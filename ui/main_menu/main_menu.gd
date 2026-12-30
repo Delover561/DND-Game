@@ -143,8 +143,9 @@ func _on_characters() -> void:
 
 
 func _on_settings() -> void:
-    status_label.text = "Настройки — в разработке"
-
+    get_tree().change_scene_to_file(
+        "res://ui/settings/settings.tscn"
+    )
 
 func _on_credits() -> void:
     status_label.text = "Команда разработчиков DND-Game"
