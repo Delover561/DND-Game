@@ -8,6 +8,7 @@ var status_label: Label
 
 
 func _ready() -> void:
+    AudioManager.play_menu_music()
     build_menu()
 
 

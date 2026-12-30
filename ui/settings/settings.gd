@@ -63,7 +63,7 @@ func build_interface() -> void:
 
     var panel := VBoxContainer.new()
     panel.custom_minimum_size.x = 560
-    panel.add_theme_constant_override("separation", 14)
+    panel.add_theme_constant_override("separation", 8)
     center.add_child(panel)
 
     var title := Label.new()
@@ -104,7 +104,7 @@ func build_interface() -> void:
     panel.add_child(graphics_panel)
 
     audio_panel = VBoxContainer.new()
-    audio_panel.add_theme_constant_override("separation", 12)
+    audio_panel.add_theme_constant_override("separation", 6)
     panel.add_child(audio_panel)
 
     build_graphics_panel()
@@ -283,7 +283,7 @@ func add_audio_slider(
     slider.min_value = 0
     slider.max_value = 100
     slider.step = 1
-    slider.custom_minimum_size.y = 28
+    slider.custom_minimum_size.y = 24
     slider.value = AudioManager.get_volume(bus_name)
 
     var track_style := StyleBoxFlat.new()

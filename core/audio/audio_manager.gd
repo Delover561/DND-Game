@@ -19,6 +19,12 @@ var ambient_player: AudioStreamPlayer
 var current_track: String = ""
 var music_loop: bool = true
 
+const MENU_MUSIC = "res://assets/audio/music/menu/main_menu.mp3"
+const LOBBY_MUSIC = "res://assets/audio/music/lobby/lobby.mp3"
+
+const FADE_DURATION: float = 1.5
+
+var music_tween: Tween
 
 func _ready() -> void:
     create_audio_buses()
@@ -171,3 +177,59 @@ func stop_music() -> void:
 func _on_music_finished() -> void:
     if music_loop and current_track != "":
         music_player.play()
+
+func play_menu_music() -> void:
+    play_music_smooth(MENU_MUSIC)
+
+
+func play_lobby_music() -> void:
+    play_music_smooth(LOBBY_MUSIC)
+
+
+func play_music_smooth(
+    path: String,
+    loop: bool = true
+) -> void:
+
+    if not ResourceLoader.exists(path):
+        push_warning("Music file not found: " + path)
+        return
+
+    if music_tween != null and music_tween.is_valid():
+        music_tween.kill()
+
+    if current_track == path and music_player.playing:
+        music_loop = loop
+        music_player.stream_paused = false
+
+        music_tween = create_tween()
+        music_tween.tween_property(
+            music_player,
+            "volume_db",
+            0.0,
+            FADE_DURATION
+        )
+        return
+
+    music_tween = create_tween()
+
+    if music_player.playing:
+        music_tween.tween_property(
+            music_player,
+            "volume_db",
+            -60.0,
+            FADE_DURATION
+        )
+
+    music_tween.tween_callback(
+        func():
+            music_player.volume_db = -60.0
+            play_music(path, loop)
+    )
+
+    music_tween.tween_property(
+        music_player,
+        "volume_db",
+        0.0,
+        FADE_DURATION
+    )
