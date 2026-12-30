@@ -1,0 +1,28 @@
+# Godot cache
+.godot/
+.import/
+
+# Game builds
+build/
+builds/
+exports/
+*.exe
+*.pck
+
+# IDE
+.vscode/
+.idea/
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# Secrets
+.env
+.env.*
+*.key
+*.pem
+
+# Logs
+*.log
+*.tmp
