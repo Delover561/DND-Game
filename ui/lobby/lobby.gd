@@ -11,16 +11,14 @@ var slots_container: VBoxContainer
 func _ready() -> void:
     AudioManager.play_lobby_music()
 
+    if NetworkManager.is_host:
+        NetworkManager.initialize_host()
+
     build_interface()
     update_players()
 
-    NetworkManager.player_connected.connect(
-        _on_players_changed
-    )
-
-    NetworkManager.player_disconnected.connect(
-        _on_players_changed
-    )
+    NetworkManager.players_updated.connect(update_players)
+    NetworkManager.connection_lost.connect(_on_connection_lost)
 
 
 func build_interface() -> void:
@@ -52,22 +50,20 @@ func build_interface() -> void:
 
     add_label(
         panel,
-        "Мастер: " + NetworkManager.player_name,
+        "Мастер: " + NetworkManager.master_name,
         22
     )
 
-    var addresses := NetworkManager.get_local_addresses()
+    var address_text := NetworkManager.server_address
 
-    var address_text := "127.0.0.1"
+    if NetworkManager.is_host:
+        var addresses := NetworkManager.get_local_addresses()
+        address_text = "127.0.0.1"
 
-    if not addresses.is_empty():
-        address_text = ", ".join(addresses)
+        if not addresses.is_empty():
+            address_text = ", ".join(addresses)
 
-    add_label(
-        panel,
-        "IP: " + address_text,
-        16
-    )
+    add_label(panel, "IP: " + address_text, 16)
 
     add_label(
         panel,
@@ -80,9 +76,7 @@ func build_interface() -> void:
     add_label(panel, "Авантюристы", 22)
 
     slots_container = VBoxContainer.new()
-    slots_container.add_theme_constant_override(
-        "separation", 5
-    )
+    slots_container.add_theme_constant_override("separation", 5)
     panel.add_child(slots_container)
 
     panel.add_child(HSeparator.new())
@@ -98,12 +92,20 @@ func build_interface() -> void:
     leave_button.pressed.connect(_on_leave)
     buttons.add_child(leave_button)
 
-    var start_button := Button.new()
-    start_button.text = "Начать приключение"
-    start_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-    style_button(start_button)
-    start_button.disabled = true
-    buttons.add_child(start_button)
+    if NetworkManager.is_host:
+        var start_button := Button.new()
+        start_button.text = "Начать приключение"
+        start_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        style_button(start_button)
+        start_button.disabled = true
+        buttons.add_child(start_button)
+    else:
+        var ready_button := Button.new()
+        ready_button.text = "Готов"
+        ready_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        style_button(ready_button)
+        ready_button.disabled = true
+        buttons.add_child(ready_button)
 
 
 func add_label(
@@ -111,7 +113,6 @@ func add_label(
     value: String,
     font_size: int
 ) -> Label:
-
     var label := Label.new()
     label.text = value
     label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -141,17 +142,17 @@ func style_button(button: Button) -> void:
     button.add_theme_stylebox_override(
         "normal", create_style(Color("#30271c"))
     )
+
     button.add_theme_stylebox_override(
         "hover", create_style(Color("#51402a"))
     )
+
     button.add_theme_stylebox_override(
         "pressed", create_style(Color("#211b14"))
     )
 
 
 func update_players() -> void:
-    var peers := multiplayer.get_peers()
-
     players_label.text = (
         "Участники: "
         + str(NetworkManager.get_player_count())
@@ -162,6 +163,13 @@ func update_players() -> void:
     for child in slots_container.get_children():
         slots_container.remove_child(child)
         child.queue_free()
+
+    var adventurers: Array[String] = []
+
+    for peer_id in NetworkManager.players:
+        if peer_id != 1:
+            var player: Dictionary = NetworkManager.players[peer_id]
+            adventurers.append(str(player["name"]))
 
     for index in range(NetworkManager.room_max_players):
         var slot := PanelContainer.new()
@@ -177,8 +185,8 @@ func update_players() -> void:
         label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
         label.add_theme_font_size_override("font_size", 16)
 
-        if index < peers.size():
-            label.text = "Игрок #" + str(peers[index])
+        if index < adventurers.size():
+            label.text = adventurers[index] + " — подключён"
             label.add_theme_color_override(
                 "font_color", Color("#8fc98a")
             )
@@ -191,12 +199,19 @@ func update_players() -> void:
         slot.add_child(label)
 
 
-func _on_players_changed(_peer_id: int) -> void:
-    call_deferred("update_players")
-
-
 func _on_leave() -> void:
     NetworkManager.disconnect_game()
+
+    get_tree().change_scene_to_file(
+        "res://ui/main_menu/main_menu.tscn"
+    )
+
+
+func _on_connection_lost() -> void:
+    NetworkManager.disconnect_message = (
+        "Мастер покинул комнату или потерял соединение.\n"
+        + "Вы были возвращены в главное меню."
+    )
 
     get_tree().change_scene_to_file(
         "res://ui/main_menu/main_menu.tscn"

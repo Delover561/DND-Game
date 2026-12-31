@@ -7,6 +7,7 @@ signal connection_lost
 signal player_connected(peer_id: int)
 signal player_disconnected(peer_id: int)
 signal network_error(message: String)
+signal players_updated
 
 const DEFAULT_PORT: int = 7777
 const MAX_PLAYERS: int = 7
@@ -15,149 +16,270 @@ const MAX_PARTICIPANTS: int = 8
 var network_peer: ENetMultiplayerPeer
 var is_host: bool = false
 var is_connecting: bool = false
+
 var room_name: String = ""
 var player_name: String = ""
+var master_name: String = ""
 var room_max_players: int = 7
 var server_port: int = DEFAULT_PORT
+var server_address: String = ""
+
+var players: Dictionary = {}
+var connection_time: float = 0.0
+var disconnect_message: String = ""
 
 
 func _ready() -> void:
-	multiplayer.peer_connected.connect(_on_peer_connected)
-	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
-	multiplayer.connected_to_server.connect(_on_connected_to_server)
-	multiplayer.connection_failed.connect(_on_connection_failed)
-	multiplayer.server_disconnected.connect(_on_server_disconnected)
+    multiplayer.peer_connected.connect(_on_peer_connected)
+    multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+    multiplayer.connected_to_server.connect(_on_connected_to_server)
+    multiplayer.connection_failed.connect(_on_connection_failed)
+    multiplayer.server_disconnected.connect(_on_server_disconnected)
 
 
-func host_game(port: int = DEFAULT_PORT, max_players: int = MAX_PLAYERS) -> Error:
-	disconnect_game()
+func _process(delta: float) -> void:
+    if is_connecting:
+        connection_time += delta
 
-	network_peer = ENetMultiplayerPeer.new()
+        if connection_time >= 15.0:
+            _on_connection_failed()
 
-	var error := network_peer.create_server(
-		port,
-		clampi(max_players, 1, MAX_PLAYERS)
-	)
 
-	if error != OK:
-		network_peer = null
-		network_error.emit("Не удалось создать сервер")
-		return error
+func host_game(
+    port: int = DEFAULT_PORT,
+    max_players: int = MAX_PLAYERS
+) -> Error:
+    disconnect_game()
 
-	multiplayer.multiplayer_peer = network_peer
+    network_peer = ENetMultiplayerPeer.new()
 
-	is_host = true
-	server_port = port
-	room_max_players = clampi(max_players, 1, MAX_PLAYERS)
+    var error := network_peer.create_server(
+        port,
+        clampi(max_players, 1, MAX_PLAYERS)
+    )
 
-	print("Server created on port: ", port)
+    if error != OK:
+        network_peer = null
+        network_error.emit("Не удалось создать сервер")
+        return error
 
-	server_created.emit()
+    multiplayer.multiplayer_peer = network_peer
 
-	return OK
+    is_host = true
+    server_port = port
+    room_max_players = clampi(max_players, 1, MAX_PLAYERS)
+
+    print("Server created on port: ", port)
+
+    server_created.emit()
+
+    return OK
 
 
 func join_game(
-	address: String,
-	port: int = DEFAULT_PORT
+    address: String,
+    port: int = DEFAULT_PORT,
+    nickname: String = "Авантюрист"
 ) -> Error:
+    disconnect_game()
 
-	disconnect_game()
+    address = address.strip_edges()
+    nickname = nickname.strip_edges().left(24)
 
-	address = address.strip_edges()
+    if address.is_empty() or nickname.is_empty():
+        network_error.emit("Заполните все поля")
+        return ERR_INVALID_PARAMETER
 
-	if address.is_empty():
-		network_error.emit("Введите IP-адрес сервера")
-		return ERR_INVALID_PARAMETER
+    network_peer = ENetMultiplayerPeer.new()
 
-	network_peer = ENetMultiplayerPeer.new()
+    var error := network_peer.create_client(address, port)
 
-	var error := network_peer.create_client(
-		address,
-		port
-	)
+    if error != OK:
+        network_peer = null
+        network_error.emit("Не удалось подключиться")
+        return error
 
-	if error != OK:
-		network_peer = null
-		network_error.emit("Не удалось подключиться")
-		return error
+    player_name = nickname
+    server_address = address
+    server_port = port
 
-	multiplayer.multiplayer_peer = network_peer
+    is_host = false
+    is_connecting = true
+    connection_time = 0.0
 
-	is_host = false
-	is_connecting = true
+    multiplayer.multiplayer_peer = network_peer
 
-	print("Connecting to: ", address, ":", port)
+    print("Connecting to: ", address, ":", port)
 
-	return OK
+    return OK
 
 
 func disconnect_game() -> void:
-	if network_peer != null:
-		network_peer.close()
+    is_host = false
+    is_connecting = false
+    connection_time = 0.0
 
-	multiplayer.multiplayer_peer = null
+    if network_peer != null:
+        network_peer.close()
 
-	network_peer = null
-	is_host = false
-	is_connecting = false
+    multiplayer.multiplayer_peer = null
+    network_peer = null
+
+    players.clear()
+    room_name = ""
+    player_name = ""
+    master_name = ""
+    server_address = ""
 
 
 func get_local_player_id() -> int:
-	if network_peer == null or is_connecting:
-		return 0
+    if network_peer == null or is_connecting:
+        return 0
 
-	return multiplayer.get_unique_id()
+    return multiplayer.get_unique_id()
 
 
 func get_player_count() -> int:
-	if network_peer == null or is_connecting:
-		return 0
+    if network_peer == null:
+        return 0
 
-	return multiplayer.get_peers().size() + 1
+    return players.size()
 
 
 func get_local_addresses() -> Array[String]:
-	var addresses: Array[String] = []
+    var addresses: Array[String] = []
 
-	for address in IP.get_local_addresses():
-		if address.is_valid_ip_address():
-			if ":" not in address and address != "127.0.0.1":
-				if address != "0.0.0.0":
-					addresses.append(address)
+    for address in IP.get_local_addresses():
+        if address.is_valid_ip_address():
+            if ":" not in address and address != "127.0.0.1":
+                if address != "0.0.0.0":
+                    addresses.append(address)
 
-	return addresses
+    return addresses
+
+
+func initialize_host() -> void:
+    if not is_host:
+        return
+
+    master_name = player_name
+
+    players[1] = {
+        "name": master_name,
+        "role": "master",
+        "ready": true
+    }
+
+    synchronize_players()
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func register_player(nickname: String) -> void:
+    if not is_host:
+        return
+
+    var peer_id := multiplayer.get_remote_sender_id()
+
+    if peer_id <= 1:
+        return
+
+    if players.has(peer_id):
+        return
+
+    if players.size() >= room_max_players + 1:
+        network_peer.disconnect_peer(peer_id)
+        return
+
+    nickname = nickname.strip_edges().left(24)
+
+    if nickname.is_empty():
+        nickname = "Авантюрист"
+
+    players[peer_id] = {
+        "name": nickname,
+        "role": "player",
+        "ready": false
+    }
+
+    synchronize_players()
+
+
+func synchronize_players() -> void:
+    if not is_host:
+        return
+
+    for peer_id in players.keys():
+        if peer_id != 1:
+            receive_room_data.rpc_id(
+                peer_id,
+                room_name,
+                master_name,
+                room_max_players,
+                players
+            )
+
+    players_updated.emit()
+
+
+@rpc("authority", "call_remote", "reliable")
+func receive_room_data(
+    new_room_name: String,
+    new_master_name: String,
+    max_players: int,
+    new_players: Dictionary
+) -> void:
+    room_name = new_room_name
+    master_name = new_master_name
+    room_max_players = max_players
+    players = new_players.duplicate(true)
+
+    var was_connecting := is_connecting
+
+    is_connecting = false
+    connection_time = 0.0
+
+    players_updated.emit()
+
+    if was_connecting:
+        connection_succeeded.emit()
 
 
 func _on_peer_connected(peer_id: int) -> void:
-	print("Player connected: ", peer_id)
-	player_connected.emit(peer_id)
+    print("Player connected: ", peer_id)
+    player_connected.emit(peer_id)
 
 
 func _on_peer_disconnected(peer_id: int) -> void:
-	print("Player disconnected: ", peer_id)
-	player_disconnected.emit(peer_id)
+    print("Player disconnected: ", peer_id)
+
+    if is_host:
+        players.erase(peer_id)
+        synchronize_players()
+
+    player_disconnected.emit(peer_id)
 
 
 func _on_connected_to_server() -> void:
-	is_connecting = false
+    print("Connected to server")
 
-	print("Connected to server")
-
-	connection_succeeded.emit()
+    register_player.rpc_id(1, player_name)
 
 
 func _on_connection_failed() -> void:
-	print("Connection failed")
+    print("Connection failed")
 
-	disconnect_game()
-
-	connection_failed.emit()
+    disconnect_game()
+    connection_failed.emit()
 
 
 func _on_server_disconnected() -> void:
-	print("Server disconnected")
+    print("Server disconnected")
 
-	disconnect_game()
+    var was_connecting := is_connecting
 
-	connection_lost.emit()
+    disconnect_game()
+
+    if was_connecting:
+        connection_failed.emit()
+    else:
+        connection_lost.emit()

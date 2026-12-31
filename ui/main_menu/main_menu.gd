@@ -11,6 +11,8 @@ func _ready() -> void:
     AudioManager.play_menu_music()
     build_menu()
 
+    if not NetworkManager.disconnect_message.is_empty():
+        show_disconnect_dialog()
 
 func build_menu() -> void:
     var background := ColorRect.new()
@@ -137,8 +139,9 @@ func _on_create_game() -> void:
     )
 
 func _on_join_game() -> void:
-    status_label.text = "Подключение — в разработке"
-
+    get_tree().change_scene_to_file(
+        "res://ui/lobby/join_room.tscn"
+    )
 
 func _on_characters() -> void:
     status_label.text = "Редактор персонажей — в разработке"
@@ -155,3 +158,114 @@ func _on_credits() -> void:
 
 func _on_exit() -> void:
     get_tree().quit()
+
+func show_disconnect_dialog() -> void:
+    var overlay := ColorRect.new()
+    overlay.color = Color(0.0, 0.0, 0.0, 0.75)
+    overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+    overlay.z_index = 100
+
+    add_child(overlay)
+
+    overlay.set_anchors_and_offsets_preset(
+        Control.PRESET_FULL_RECT
+    )
+
+    var center := CenterContainer.new()
+    overlay.add_child(center)
+
+    center.set_anchors_and_offsets_preset(
+        Control.PRESET_FULL_RECT
+    )
+
+    var panel := PanelContainer.new()
+    panel.custom_minimum_size = Vector2(580, 280)
+
+    var panel_style := create_style(Color("#211c16"))
+
+    panel_style.content_margin_left = 30
+    panel_style.content_margin_right = 30
+    panel_style.content_margin_top = 24
+    panel_style.content_margin_bottom = 24
+
+    panel.add_theme_stylebox_override(
+        "panel", panel_style
+    )
+
+    center.add_child(panel)
+
+    var content := VBoxContainer.new()
+    content.add_theme_constant_override("separation", 20)
+    panel.add_child(content)
+
+    var title := Label.new()
+    title.text = "ПРИКЛЮЧЕНИЕ ЗАВЕРШЕНО"
+    title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+
+    title.add_theme_font_size_override("font_size", 26)
+    title.add_theme_color_override("font_color", GOLD)
+
+    content.add_child(title)
+
+    var separator := HSeparator.new()
+
+    var separator_style := StyleBoxLine.new()
+    separator_style.color = Color("#937749")
+    separator_style.thickness = 2
+
+    separator.add_theme_stylebox_override(
+        "separator", separator_style
+    )
+
+    content.add_child(separator)
+
+    var message := Label.new()
+    message.text = NetworkManager.disconnect_message
+    message.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+    message.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+    message.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+    message.custom_minimum_size = Vector2(500, 70)
+
+    message.add_theme_font_size_override("font_size", 19)
+    message.add_theme_color_override("font_color", GOLD)
+
+    content.add_child(message)
+
+    NetworkManager.disconnect_message = ""
+
+    var button_center := CenterContainer.new()
+    content.add_child(button_center)
+
+    var button := Button.new()
+    button.text = "Понятно"
+    button.custom_minimum_size = Vector2(220, 48)
+
+    button.mouse_default_cursor_shape = (
+        Control.CURSOR_POINTING_HAND
+    )
+
+    button.add_theme_font_size_override("font_size", 22)
+    button.add_theme_color_override("font_color", GOLD)
+    button.add_theme_color_override("font_hover_color", Color.WHITE)
+
+    button.add_theme_stylebox_override(
+        "normal", create_style(Color("#30271c"))
+    )
+
+    button.add_theme_stylebox_override(
+        "hover", create_style(Color("#51402a"))
+    )
+
+    button.add_theme_stylebox_override(
+        "pressed", create_style(Color("#211b14"))
+    )
+
+    button.add_theme_stylebox_override(
+        "focus", StyleBoxEmpty.new()
+    )
+
+    button_center.add_child(button)
+
+    button.pressed.connect(overlay.queue_free)
+
+    button.grab_focus()
