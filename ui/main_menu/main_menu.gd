@@ -132,8 +132,9 @@ func create_style(background_color: Color) -> StyleBoxFlat:
 
 
 func _on_create_game() -> void:
-    status_label.text = "Создание комнаты — в разработке"
-
+    get_tree().change_scene_to_file(
+        "res://ui/lobby/create_room.tscn"
+    )
 
 func _on_join_game() -> void:
     status_label.text = "Подключение — в разработке"
