@@ -1,5 +1,8 @@
 extends Control
 
+signal lobby_character_selected(id: String)
+var lobby_mode: bool = false
+
 const Sheet = preload("res://ui/character_sheet/character_sheet.tscn")
 const Inventory = preload("res://core/characters/character_inventory.gd")
 const EquipmentPanel = preload("res://ui/character_creator/equipment_panel.gd")
@@ -814,7 +817,9 @@ func _open_equipment() -> void:
 		add_child(equipment_page)
 		equipment_page.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 		equipment_page.back_requested.connect(_open_story)
-		equipment_page.save_requested.connect(_save_character)
+		equipment_page.save_requested.connect(_save_for_lobby if lobby_mode else _save_character)
+		if lobby_mode:
+			equipment_page.save_button.text = "Сохранить и выбрать"
 		equipment_page.sheet_requested.connect(_open_sheet)
 		equipment_page.collection_requested.connect(_show_saved)
 	story_page.hide()
@@ -844,6 +849,11 @@ func _open_sheet() -> void:
 	else:
 		sheet_page.hide()
 		equipment_page.status.text = "Не удалось открыть сохранённого героя"
+
+
+func _save_for_lobby() -> void:
+	if _save_character():
+		lobby_character_selected.emit(saved_id)
 
 
 func _save_character() -> bool:

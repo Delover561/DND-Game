@@ -1,5 +1,7 @@
 extends Control
 
+const Hero = preload("res://core/network/lobby_character.gd")
+const Store = preload("res://core/saves/character_store.gd")
 const ReadinessBar = preload("res://ui/components/readiness_bar.gd")
 const ReadinessSeal = preload("res://ui/components/readiness_seal.gd")
 
@@ -10,6 +12,23 @@ const PANEL := Color("#211c16")
 const BORDER := Color("#937749")
 const MUTED := Color("#b9a17c")
 const EMPTY := Color("#8f8574")
+
+var lobby_scroll: ScrollContainer
+var hero_status: Label
+var select_button: Button
+var create_button: Button
+var hero_view_button: Button
+var hero_dialog: AcceptDialog
+var hero_list: ItemList
+var hero_entries: Array[Dictionary] = []
+var hero_detail: AcceptDialog
+var hero_detail_text: Label
+var hero_detail_portrait: TextureRect
+var editor_overlay: Control
+var editor_confirm: ConfirmationDialog
+var pending_hero: String = ""
+var pending_revision: int = 0
+var selection_timer: Timer
 
 var room_label: Label
 var address_label: Label
@@ -35,6 +54,7 @@ func _ready() -> void:
 	AudioManager.play_lobby_music()
 	build_interface()
 	NetworkManager.players_updated.connect(update_players)
+	NetworkManager.session_started.connect(_on_session_started)
 	NetworkManager.connection_lost.connect(_on_connection_lost)
 	InterfaceManager.theme_changed.connect(refresh_magic)
 	if NetworkManager.is_host:
@@ -50,6 +70,7 @@ func build_interface() -> void:
 	background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	var scroll := ScrollContainer.new()
+	lobby_scroll = scroll
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
 	add_child(scroll)
 	scroll.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -82,6 +103,8 @@ func build_interface() -> void:
 	build_master_card(content)
 	build_readiness(content)
 	build_slots(content)
+	if not NetworkManager.is_host:
+		build_character_actions(content)
 	build_actions(content)
 
 	request_timer = Timer.new()
@@ -89,6 +112,11 @@ func build_interface() -> void:
 	request_timer.wait_time = 3.0
 	add_child(request_timer)
 	request_timer.timeout.connect(_on_ready_timeout)
+	selection_timer = Timer.new()
+	selection_timer.one_shot = true
+	selection_timer.wait_time = 5.0
+	add_child(selection_timer)
+	selection_timer.timeout.connect(_selection_timeout)
 
 
 func build_master_card(content: Control) -> void:
@@ -143,16 +171,30 @@ func create_slot() -> Dictionary:
 	row.add_theme_constant_override("separation", 10)
 	card.add_child(row)
 	var icon := add_icon(row, empty_icon, Vector2(26, 26))
-	var nickname := add_label(row, "", 17, GOLD)
-	nickname.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var words := VBoxContainer.new()
+	words.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	words.add_theme_constant_override("separation",0)
+	words.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_child(words)
+	var nickname := add_label(words, "", 17, GOLD)
+	var description := add_label(words, "", 12, MUTED)
+	description.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	description.hide()
+	var view := make_button(row,"Лист")
+	view.custom_minimum_size = Vector2(56,30)
+	view.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	view.add_theme_font_size_override("font_size",13)
+	view.hide()
 	nickname.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	nickname.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	var seal := ReadinessSeal.new()
 	row.add_child(seal)
 	var state := add_label(row, "", 15, MUTED)
-	state.custom_minimum_size.x = 116
+	state.custom_minimum_size.x = 130
 	state.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	return {"card": card, "icon": icon, "nickname": nickname, "seal": seal, "state": state, "peer_id": 0}
+	var entry := {"card": card, "icon": icon, "nickname": nickname, "description": description, "view": view, "seal": seal, "state": state, "peer_id": 0, "portrait_bytes": PackedByteArray(), "portrait_texture": null}
+	view.pressed.connect(func(): _show_hero_details(int(entry["peer_id"])))
+	return entry
 
 
 func ensure_slots(count: int) -> void:
@@ -230,13 +272,14 @@ func update_players() -> void:
 	if start_button != null:
 		start_button.disabled = not NetworkManager.can_start_adventure()
 	if ready_button != null:
+		_update_character_actions()
 		var local_ready := NetworkManager.is_local_player_ready()
 		if waiting_for_ready and local_ready == requested_ready:
 			waiting_for_ready = false
 			request_timer.stop()
 			status_label.text = ""
 		var local_id := NetworkManager.get_local_player_id()
-		ready_button.disabled = waiting_for_ready or local_id <= 1 or not NetworkManager.players.has(local_id)
+		ready_button.disabled = waiting_for_ready or local_id <= 1 or not NetworkManager.local_has_character() or not pending_hero.is_empty() or editor_overlay != null
 		ready_button.text = "Отменить готовность" if local_ready else "Готов к приключению"
 
 
@@ -248,6 +291,9 @@ func update_slot(slot: Dictionary, peer_id: int) -> void:
 	var state: Label = slot["state"]
 	var icon: TextureRect = slot["icon"]
 	var seal: Control = slot["seal"]
+	var description: Label = slot["description"]
+	var view: Button = slot["view"]
+	var profile: Dictionary = player.get("character",{})
 	if int(slot["peer_id"]) != peer_id:
 		# A different occupant must not inherit the previous player's flash.
 		seal.set_state(false, false, InterfaceManager.get_accent(), InterfaceManager.glow_intensity)
@@ -257,10 +303,23 @@ func update_slot(slot: Dictionary, peer_id: int) -> void:
 		if peer_id == NetworkManager.get_local_player_id():
 			nickname.text += " (Вы)"
 		nickname.add_theme_color_override("font_color", GOLD)
-		icon.texture = shield_icon
-		state.text = "Готов" if is_ready else "Не готов"
+		var editing := bool(player.get("editing_character",false))
+		description.visible = true
+		description.text = "Персонаж не выбран" if profile.is_empty() else _hero_summary(profile)
+		description.tooltip_text = description.text
+		view.visible = not profile.is_empty()
+		var bytes: PackedByteArray = profile.get("portrait",PackedByteArray())
+		if bytes != slot["portrait_bytes"]:
+			slot["portrait_bytes"] = bytes
+			slot["portrait_texture"] = Hero.texture_for(profile)
+		icon.texture = slot["portrait_texture"] if slot["portrait_texture"] != null else shield_icon
+		state.text = "Создаёт героя" if editing else ("Готов" if is_ready else "Не готов")
 		state.add_theme_color_override("font_color", GOLD if is_ready else MUTED)
 	else:
+		description.hide()
+		view.hide()
+		slot["portrait_bytes"] = PackedByteArray()
+		slot["portrait_texture"] = null
 		nickname.text = "Свободное место"
 		nickname.add_theme_color_override("font_color", EMPTY)
 		icon.texture = empty_icon
@@ -302,8 +361,12 @@ func _on_ready_timeout() -> void:
 func _on_start_pressed() -> void:
 	if not NetworkManager.is_host or not NetworkManager.can_start_adventure():
 		return
-	# The game world does not exist yet. Do not change to a nonexistent scene.
-	status_label.text = "Отряд готов! Игровая сцена будет подключена следующим этапом."
+	if NetworkManager.start_session() != OK:
+		status_label.text = "Не удалось начать приключение."
+
+
+func _on_session_started() -> void:
+	get_tree().change_scene_to_file.call_deferred("res://ui/game_table/game_table.tscn")
 
 
 func _on_leave() -> void:
@@ -407,3 +470,204 @@ func make_icon(kind: String, pixel_size: int) -> Texture2D:
 	if image.load_svg_from_string(svg) != OK:
 		return null
 	return ImageTexture.create_from_image(image)
+
+func build_character_actions(content: Control) -> void:
+	add_divider(content)
+	var header := add_label(content,"ВАШ ПЕРСОНАЖ",16,GOLD)
+	header.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hero_status = add_label(content,"Персонаж не выбран",14,MUTED)
+	hero_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hero_status.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation",8)
+	content.add_child(row)
+	select_button = make_button(row,"Выбрать героя")
+	select_button.pressed.connect(_show_collection)
+	create_button = make_button(row,"Создать героя")
+	create_button.pressed.connect(_open_creator)
+	hero_view_button = make_button(row,"Лист героя")
+	hero_view_button.pressed.connect(func(): _show_hero_details(NetworkManager.get_local_player_id()))
+	hero_view_button.hide()
+
+
+func _hero_summary(profile: Dictionary) -> String:
+	return "%s • %s • %s • Ур. %d" % [profile["name"],Hero.RACES.get(profile["race"],""),Hero.CLASSES.get(profile["class"],""),int(profile["level"])]
+
+
+func _update_character_actions() -> void:
+	if hero_status == null:
+		return
+	var local_id := NetworkManager.get_local_player_id()
+	var player: Dictionary = NetworkManager.players.get(local_id,{})
+	var profile: Dictionary = player.get("character",{})
+	if not pending_hero.is_empty() and str(profile.get("id","")) == pending_hero and int(player.get("character_revision",0)) >= pending_revision and not bool(player.get("editing_character",false)):
+		pending_hero = ""
+		selection_timer.stop()
+		status_label.text = "Персонаж выбран"
+	hero_status.text = "Персонаж не выбран" if profile.is_empty() else _hero_summary(profile)
+	hero_status.tooltip_text = hero_status.text
+	var busy := local_id <= 1 or player.is_empty() or editor_overlay != null or not pending_hero.is_empty()
+	select_button.disabled = busy
+	create_button.disabled = busy
+	hero_view_button.visible = not profile.is_empty()
+
+
+func _show_collection() -> void:
+	if hero_dialog == null:
+		hero_dialog = AcceptDialog.new()
+		hero_dialog.title = "МОИ ПЕРСОНАЖИ"
+		hero_dialog.ok_button_text = "Закрыть"
+		add_child(hero_dialog)
+		hero_list = ItemList.new()
+		hero_list.custom_minimum_size = Vector2(580,250)
+		hero_dialog.add_child(hero_list)
+		hero_dialog.add_button("Выбрать",true,"choose")
+		hero_dialog.add_button("Создать нового",true,"new")
+		hero_dialog.custom_action.connect(_collection_action)
+		hero_list.item_activated.connect(func(_index: int): _collection_action("choose"))
+	hero_entries = Store.list_characters()
+	hero_list.clear()
+	for entry in hero_entries:
+		hero_list.add_item("%s — %s / %s" % [entry["name"],Hero.RACES.get(entry["race"],""),Hero.CLASSES.get(entry["class"],"")])
+	if hero_entries.is_empty():
+		hero_list.add_item("Нет героев. Создайте нового персонажа.")
+		hero_list.set_item_disabled(0,true)
+	else:
+		hero_list.select(0)
+	hero_dialog.popup_centered()
+
+
+func _collection_action(action: StringName) -> void:
+	if action == "new":
+		hero_dialog.hide()
+		_open_creator()
+	elif action == "choose":
+		var selected := hero_list.get_selected_items()
+		if selected.is_empty() or selected[0] >= hero_entries.size():
+			return
+		var id := str(hero_entries[selected[0]]["id"])
+		hero_dialog.hide()
+		_select_hero(id)
+
+
+func _select_hero(id: String) -> bool:
+	var profile := Hero.from_save(id)
+	if profile.is_empty():
+		status_label.text = "Не удалось загрузить героя"
+		return false
+	var error := NetworkManager.select_local_character(profile)
+	if error != OK:
+		status_label.text = "Не удалось отправить героя"
+		return false
+	pending_hero = id
+	var local: Dictionary = NetworkManager.players.get(NetworkManager.get_local_player_id(),{})
+	pending_revision = int(local.get("character_revision",0)) + 1
+	selection_timer.start()
+	status_label.text = "Ожидание подтверждения сервера..."
+	ready_button.disabled = true
+	_update_character_actions()
+	return true
+
+
+func _selection_timeout() -> void:
+	pending_hero = ""
+	NetworkManager.set_local_character_editing(false)
+	status_label.text = "Сервер не подтвердил персонажа. Выберите его снова."
+	update_players()
+
+
+func _open_creator() -> void:
+	if editor_overlay != null or not pending_hero.is_empty():
+		return
+	if NetworkManager.set_local_character_editing(true) != OK:
+		status_label.text = "Нет соединения с комнатой"
+		return
+	var scene := load("res://ui/character_creator/character_creator.tscn") as PackedScene
+	if scene == null:
+		NetworkManager.set_local_character_editing(false)
+		return
+	editor_overlay = Control.new()
+	add_child(editor_overlay)
+	editor_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var bg := ColorRect.new()
+	bg.color = BACKGROUND
+	editor_overlay.add_child(bg)
+	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var layout := VBoxContainer.new()
+	editor_overlay.add_child(layout)
+	layout.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var toolbar := HBoxContainer.new()
+	layout.add_child(toolbar)
+	var back := make_button(toolbar,"← Вернуться в лобби")
+	back.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	back.pressed.connect(_confirm_editor_exit)
+	var caption := add_label(toolbar,"Создание героя • Вы остаётесь в комнате",14,MUTED)
+	caption.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	var creator := scene.instantiate() as Control
+	creator.lobby_mode = true
+	creator.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	creator.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	creator.lobby_character_selected.connect(_on_creator_selected)
+	layout.add_child(creator)
+	lobby_scroll.hide()
+	ready_button.disabled = true
+	_update_character_actions()
+
+
+func _confirm_editor_exit() -> void:
+	if editor_confirm == null:
+		editor_confirm = ConfirmationDialog.new()
+		editor_confirm.title = "Вернуться в лобби?"
+		editor_confirm.dialog_text = "Несохранённые изменения могут быть потеряны."
+		editor_confirm.ok_button_text = "Вернуться"
+		editor_confirm.cancel_button_text = "Продолжить"
+		add_child(editor_confirm)
+		editor_confirm.confirmed.connect(_cancel_creator)
+	editor_confirm.popup_centered()
+
+
+func _cancel_creator() -> void:
+	NetworkManager.set_local_character_editing(false)
+	_close_creator()
+
+
+func _on_creator_selected(id: String) -> void:
+	if _select_hero(id):
+		_close_creator()
+
+
+func _close_creator() -> void:
+	if editor_overlay != null:
+		editor_overlay.hide()
+		editor_overlay.queue_free()
+		editor_overlay = null
+	lobby_scroll.show()
+	update_players()
+
+
+func _show_hero_details(peer_id: int) -> void:
+	var player: Dictionary = NetworkManager.players.get(peer_id,{})
+	var profile: Dictionary = player.get("character",{})
+	if profile.is_empty():
+		return
+	if hero_detail == null:
+		hero_detail = AcceptDialog.new()
+		hero_detail.title = "ЛИСТ АВАНТЮРИСТА"
+		hero_detail.ok_button_text = "Закрыть"
+		add_child(hero_detail)
+		var row := HBoxContainer.new()
+		row.custom_minimum_size.x = 460
+		hero_detail.add_child(row)
+		hero_detail_portrait = add_icon(row,shield_icon,Vector2(112,112))
+		hero_detail_text = add_label(row,"",17,GOLD)
+		hero_detail_text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		hero_detail_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	var texture := Hero.texture_for(profile)
+	hero_detail_portrait.texture = texture if texture != null else shield_icon
+	var lines := PackedStringArray([_hero_summary(profile),"Здоровье: %d / %d  •  Броня: %d" % [profile["hp"],profile["max_hp"],profile["ac"]],"Скорость: %d футов" % profile["speed"],""])
+	for i in range(Store.KEYS.size()):
+		var score := int(profile["attributes"][Store.KEYS[i]])
+		lines.append("%s: %d (%+d)" % [Hero.TITLES[i],score,floori((float(score)-10.0)/2.0)])
+	hero_detail_text.text = "
+".join(lines)
+	hero_detail.popup_centered()

@@ -2,6 +2,7 @@ extends Control
 ## Sheet usable both in the editor and as an independent scene.
 signal back_requested
 
+const SkillPanel = preload("res://ui/character_sheet/skills_panel.gd")
 const Store = preload("res://core/saves/character_store.gd")
 const Inventory = preload("res://core/characters/character_inventory.gd")
 const Progress = preload("res://core/characters/character_progress.gd")
@@ -42,6 +43,7 @@ var status: Label
 var equipment_text: Label
 var bag_text: Label
 var story_text: Label
+var skill_panel: VBoxContainer
 var sheet_button: Button
 var magic := GOLD
 var xp_dialog: ConfirmationDialog
@@ -262,6 +264,9 @@ func _build() -> void:
 	story_text = _label(story_scroll,"",16,MUTED)
 	story_text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	story_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	skill_panel = SkillPanel.new()
+	skill_panel.name = "Навыки и D20"
+	tabs.add_child(skill_panel)
 	status = _label(main,"",15,MUTED,true)
 	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 
@@ -304,6 +309,7 @@ func open_character(id: String) -> bool:
 	amount_xp.value = 75
 	empty_message.hide()
 	content.show()
+	skill_panel.setup(id,loaded["attributes"],loaded.get("skills",{}),Progress.level_for(int(progress["xp"])))
 	_refresh_character()
 	status.text = "Изменения здоровья и опыта сохраняются автоматически."
 	return true
@@ -353,6 +359,8 @@ func _refresh_progress() -> void:
 	var xp := int(progress["xp"])
 	var level := Progress.level_for(xp)
 	level_label.text = "Уровень %d" % level
+	if skill_panel != null and skill_panel.level != level:
+		skill_panel.set_level(level)
 	if level >= Progress.MAX_LEVEL:
 		xp_label.text = "%d опыта  •  Макс. уровень" % xp
 		xp_bar.max_value = 1

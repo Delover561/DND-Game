@@ -45,6 +45,7 @@ var hero_label: Label
 var status: Label
 var explanation: Label
 var stats: Dictionary = {}
+var save_button: Button
 var remove_button: Button
 var equip_button: Button
 var add_dialog: ConfirmationDialog
@@ -184,7 +185,8 @@ func _build() -> void:
 	var footer := HBoxContainer.new()
 	column.add_child(footer)
 	button(footer, "Назад — предыстория").pressed.connect(func(): back_requested.emit())
-	button(footer, "Сохранить").pressed.connect(func(): save_requested.emit())
+	save_button = button(footer, "Сохранить")
+	save_button.pressed.connect(func(): save_requested.emit())
 	button(footer, "Лист героя").pressed.connect(func(): sheet_requested.emit())
 	button(footer, "Мои персонажи").pressed.connect(func(): collection_requested.emit())
 

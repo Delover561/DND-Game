@@ -1,5 +1,6 @@
 extends RefCounted
 ## Local character collection. A custom image is embedded as PNG bytes.
+const Skills = preload("res://core/characters/character_skills.gd")
 const Progress = preload("res://core/characters/character_progress.gd")
 const Inventory = preload("res://core/characters/character_inventory.gd")
 const DIRECTORY := "user://characters"
@@ -39,6 +40,8 @@ static func validate(data: Dictionary) -> bool:
 		return false
 	if data.has("progress") and (not data.has("inventory") or not Progress.valid(data["progress"], int(data["inventory"]["hp"]))):
 		return false
+	if data.has("skills") and not Skills.valid(data["skills"]):
+		return false
 	return str(data.get("backstory","")).length() <= 20000
 
 static func save_character(data: Dictionary, existing_id: String = "") -> Dictionary:
@@ -68,6 +71,12 @@ static func save_character(data: Dictionary, existing_id: String = "") -> Dictio
 		var previous := load_character(existing_id)
 		if previous.has("progress"):
 			config.set_value("character","progress",Progress.adapted(previous["progress"],int(data["inventory"]["hp"])))
+	if data.has("skills"):
+		config.set_value("character","skills",data["skills"])
+	elif not existing_id.is_empty():
+		var prior := load_character(existing_id)
+		if prior.has("skills"):
+			config.set_value("character","skills",prior["skills"])
 	var texture: Texture2D = data.get("portrait_texture")
 	var custom: bool = bool(data.get("custom_portrait",false))
 	config.set_value("portrait","custom",custom)
@@ -119,6 +128,8 @@ static func load_character(id: String) -> Dictionary:
 		data["inventory"] = config.get_value("character","inventory")
 	if config.has_section_key("character","progress"):
 		data["progress"] = config.get_value("character","progress")
+	if config.has_section_key("character","skills"):
+		data["skills"] = config.get_value("character","skills")
 	if not validate(data):
 		return {}
 	data["updated"] = int(config.get_value("meta","updated",0))
@@ -164,5 +175,18 @@ static func update_progress(id: String, progress: Dictionary) -> Error:
 	if not config.has_section_key("character","inventory"):
 		config.set_value("character","inventory",inventory)
 	config.set_value("character","progress",progress)
+	config.set_value("meta","updated",int(Time.get_unix_time_from_system()))
+	return _write_config(config,id)
+
+static func update_skills(id: String, ranks: Dictionary) -> Error:
+	if not Skills.valid(ranks):
+		return ERR_INVALID_DATA
+	if load_character(id).is_empty():
+		return ERR_FILE_NOT_FOUND
+	var config := ConfigFile.new()
+	var error := config.load(DIRECTORY.path_join(id + ".cfg"))
+	if error != OK:
+		return error
+	config.set_value("character","skills",ranks)
 	config.set_value("meta","updated",int(Time.get_unix_time_from_system()))
 	return _write_config(config,id)
