@@ -1,5 +1,6 @@
 extends Control
 
+const World = preload("res://core/session/world_model.gd")
 const Hero = preload("res://core/network/lobby_character.gd")
 const Store = preload("res://core/saves/character_store.gd")
 const ReadinessBar = preload("res://ui/components/readiness_bar.gd")
@@ -40,6 +41,7 @@ var bar: Control
 var rows_container: VBoxContainer
 var slots: Array[Dictionary] = []
 var start_button: Button
+var prepared_toggle: CheckBox
 var ready_button: Button
 var waiting_for_ready: bool = false
 var requested_ready: bool = false
@@ -103,6 +105,12 @@ func build_interface() -> void:
 	build_master_card(content)
 	build_readiness(content)
 	build_slots(content)
+	if NetworkManager.is_host and FileAccess.file_exists(World.PREPARED_MAP_FILE):
+		prepared_toggle = CheckBox.new()
+		prepared_toggle.text = "Использовать подготовленную карту"
+		prepared_toggle.button_pressed = true
+		prepared_toggle.add_theme_color_override("font_color",GOLD)
+		content.add_child(prepared_toggle)
 	if not NetworkManager.is_host:
 		build_character_actions(content)
 	build_actions(content)
@@ -361,8 +369,8 @@ func _on_ready_timeout() -> void:
 func _on_start_pressed() -> void:
 	if not NetworkManager.is_host or not NetworkManager.can_start_adventure():
 		return
-	if NetworkManager.start_session() != OK:
-		status_label.text = "Не удалось начать приключение."
+	if NetworkManager.start_session(is_instance_valid(prepared_toggle) and prepared_toggle.button_pressed) != OK:
+		status_label.text = "Не удалось начать приключение. Проверьте подготовленную карту."
 
 
 func _on_session_started() -> void:

@@ -9,9 +9,13 @@ signal player_disconnected(peer_id: int)
 signal network_error(message: String)
 signal players_updated
 signal session_started
+signal npc_notice(actor: int,target: String)
+signal npc_result(target: String,result: Dictionary)
+signal chest_result(target: String,result: Dictionary,token: int)
 signal world_updated
 signal session_music_changed
 
+const PrepMenu = preload("res://ui/game_table/preparation_menu.gd")
 const World = preload("res://core/session/world_model.gd")
 const Combat = preload("res://core/session/combat_model.gd")
 const Hero = preload("res://core/network/lobby_character.gd")
@@ -39,6 +43,11 @@ var disconnect_message: String = ""
 
 const MUSIC_MAX_BYTES := 12 * 1024 * 1024
 const MUSIC_CHUNK := 24576
+var explore_last: Dictionary = {}
+# In fog, walk one cell at a time on the host. This exposes nearby secrets
+# only when each authoritative step arrives, instead of at the destination.
+var fog_walks: Dictionary = {}
+const FOG_STEP_SECONDS := 0.32
 var music_info: Dictionary = {}
 var music_bytes := PackedByteArray()
 var music_revision := 0
@@ -51,6 +60,8 @@ var music_rx_revision := -1
 
 
 func _ready() -> void:
+	get_tree().scene_changed.connect(_install_prep_menu)
+	_install_prep_menu.call_deferred()
 	multiplayer.peer_connected.connect(_on_peer_connected)
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	multiplayer.connected_to_server.connect(_on_connected_to_server)
@@ -58,8 +69,14 @@ func _ready() -> void:
 	multiplayer.server_disconnected.connect(_on_server_disconnected)
 
 
+func _install_prep_menu() -> void:
+	var scene := get_tree().current_scene
+	if scene!=null and scene.scene_file_path=="res://ui/main_menu/main_menu.tscn":
+		PrepMenu.install(scene)
+
 func _process(delta: float) -> void:
 	_pump_music()
+	_pump_fog_walks(delta)
 	if is_connecting:
 		connection_time += delta
 		if connection_time >= 15.0:
@@ -121,6 +138,8 @@ func disconnect_game() -> void:
 	players.clear()
 	session_active = false
 	world_state = {}
+	explore_last.clear()
+	fog_walks.clear()
 	music_pending.clear()
 	music_bytes.clear()
 	music_info.clear()
@@ -298,6 +317,7 @@ func _on_peer_disconnected(peer_id: int) -> void:
 		synchronize_players()
 		if session_active:
 			Combat.disconnected(world_state,peer_id)
+			world_state.get("npc_sessions",{}).erase(peer_id)
 			World.append_log(world_state,"Один из авантюристов отключился.")
 			_sync_world()
 	player_disconnected.emit(peer_id)
@@ -390,14 +410,17 @@ func request_character_editing(value: bool) -> void:
 	synchronize_players()
 
 # Game table: server owns the state; a client can move only its own hero.
-func start_session() -> Error:
+func start_session(use_prepared: bool = false) -> Error:
 	if not is_host or network_peer == null or not can_start_adventure():
 		return ERR_UNAVAILABLE
 	world_state = World.from_players(players)
+	if use_prepared and not World.load_map(world_state,World.PREPARED_MAP_FILE,true):
+		world_state = {}
+		return ERR_CANT_OPEN
 	session_active = true
 	for peer_id in players:
 		if int(peer_id) != 1:
-			receive_session.rpc_id(peer_id,World.visible_state(world_state,false))
+			receive_session.rpc_id(peer_id,World.visible_state(world_state,false,int(peer_id)))
 	session_started.emit()
 	return OK
 
@@ -414,10 +437,9 @@ func receive_session(snapshot: Dictionary) -> void:
 func _sync_world() -> void:
 	if not is_host or not session_active:
 		return
-	var visible := World.visible_state(world_state,false)
 	for peer_id in players:
 		if int(peer_id) != 1:
-			receive_world.rpc_id(peer_id,visible)
+			receive_world.rpc_id(peer_id,World.visible_state(world_state,false,int(peer_id)))
 	world_updated.emit()
 
 
@@ -433,6 +455,7 @@ func move_world_entity(id: String, cell: Vector2i) -> Error:
 	if Combat.active(world_state) or not session_active or network_peer == null:
 		return ERR_UNAVAILABLE
 	if is_host:
+		fog_walks.erase(id)
 		if not World.move(world_state,id,cell,1):
 			return ERR_INVALID_PARAMETER
 		_sync_world()
@@ -452,7 +475,56 @@ func request_world_move(id: String,cell: Vector2i) -> void:
 	var actor := multiplayer.get_remote_sender_id()
 	if actor <= 1 or not players.has(actor):
 		return
-	if World.move(world_state,id,cell,actor):
+	var e: Dictionary = world_state["entities"].get(id,{})
+	if e.is_empty() or not e.get("player",false) or int(e.get("owner",0))!=actor:
+		return
+	var route := World.player_route(world_state,id,cell)
+	if route.is_empty():
+		return
+	fog_walks.erase(id)
+	# If any cell of the route intersects painted fog, step through it rather
+	# than reveal the final location before the figure gets there.
+	var through_fog := World.fogged(world_state,e["cell"])
+	for step in route:
+		if World.fogged(world_state,step):
+			through_fog = true
+			break
+	if through_fog:
+		fog_walks[id] = {"actor":actor,"route":route,"wait":0.0}
+	elif World.move(world_state,id,cell,actor):
+		_sync_world()
+
+func _pump_fog_walks(delta: float) -> void:
+	if fog_walks.is_empty():
+		return
+	if not is_host or not session_active or Combat.active(world_state):
+		fog_walks.clear()
+		return
+	var changed := false
+	for id in fog_walks.keys():
+		var walk: Dictionary = fog_walks[id]
+		var actor := int(walk["actor"])
+		if not players.has(actor) or not world_state["entities"].has(id):
+			fog_walks.erase(id)
+			continue
+		walk["wait"] = float(walk["wait"])-delta
+		if float(walk["wait"])>0.0:
+			continue
+		var route: Array = walk["route"]
+		if route.is_empty():
+			fog_walks.erase(id)
+			continue
+		var next: Vector2i = route.pop_front()
+		var current: Vector2i = world_state["entities"][id]["cell"]
+		if (next-current).abs().x+(next-current).abs().y!=1 or not World.move(world_state,id,next,actor):
+			fog_walks.erase(id)
+			continue
+		changed = true
+		if route.is_empty():
+			fog_walks.erase(id)
+		else:
+			walk["wait"] = FOG_STEP_SECONDS
+	if changed:
 		_sync_world()
 
 
@@ -509,6 +581,7 @@ func save_world_map() -> Error:
 func load_world_map() -> bool:
 	if Combat.active(world_state) or not is_host or not session_active or not World.load_map(world_state):
 		return false
+	fog_walks.clear()
 	_sync_world()
 	return true
 
@@ -532,6 +605,121 @@ func request_world_chat(text: String) -> void:
 		return
 	World.append_log(world_state,str(players[actor]["name"])+": "+text.left(240))
 	_sync_world()
+
+# Exploration does not grant loot or alter HP. The master resolves interactions.
+func explore_command(op: String,target: String = "",sides: int = 20,count: int = 1,modifier: int = 0) -> Error:
+	if is_host or not session_active or not _client_registered() or Combat.active(world_state):
+		return ERR_UNAVAILABLE
+	return rpc_id(1,"request_explore",op,target,sides,count,modifier)
+
+
+@rpc("any_peer","call_remote","reliable")
+func request_explore(op: String,target: String,sides: int,count: int,modifier: int) -> void:
+	if not is_host or not session_active or Combat.active(world_state) or target.length()>96:
+		return
+	var actor := multiplayer.get_remote_sender_id()
+	if actor<=1 or not players.has(actor):
+		return
+	var now := Time.get_ticks_msec()
+	if now-int(explore_last.get(actor,-10000))<350:
+		return
+	var ok := false
+	if op=="interact":
+		ok = World.interaction(world_state,actor,target)
+	elif op=="roll":
+		ok = World.roll_exploration(world_state,actor,sides,count,modifier)
+	if ok:
+		explore_last[actor] = now
+		_sync_world()
+
+func edit_npc(target: String,config: Dictionary) -> bool:
+	if not is_host or not session_active or Combat.active(world_state):
+		return false
+	if not World.edit_dialogue(world_state,target,config):
+		return false
+	_sync_world()
+	return true
+
+func request_npc(target: String,op: String,value: String = "") -> Error:
+	if not session_active or not _client_registered():
+		return ERR_UNAVAILABLE
+	return rpc_id(1,"_npc_request",target,op,value)
+
+@rpc("any_peer","call_remote","reliable")
+func _npc_request(target: String,op: String,value: String) -> void:
+	if not is_host or not session_active or target.length()>96 or value.length()>240:
+		return
+	var actor := multiplayer.get_remote_sender_id()
+	if actor<=1 or not players.has(actor):
+		return
+	var now := Time.get_ticks_msec()
+	if now-int(explore_last.get(actor,-10000))<75 and op!="end":
+		_npc_response.rpc_id(actor,target,{"ok":false,"message":"Подождите немного."})
+		return
+	explore_last[actor] = now
+	var result := World.npc_action(world_state,actor,target,op,value)
+	if result.get("ok",false):
+		_sync_world()
+		if op!="end":
+			npc_notice.emit(actor,target)
+	if op!="end":
+		_npc_response.rpc_id(actor,target,result)
+
+func reply_npc(actor: int,target: String,line: String) -> bool:
+	if not is_host or not session_active or not players.has(actor):
+		return false
+	var result := World.npc_reply(world_state,actor,target,line)
+	if not result.get("ok",false):
+		return false
+	_npc_response.rpc_id(actor,target,result)
+	world_updated.emit()
+	return true
+
+@rpc("authority","call_remote","reliable")
+func _npc_response(target: String,result: Dictionary) -> void:
+	if not is_host and session_active:
+		npc_result.emit(target,result)
+
+func edit_chest(target: String,op: String,args: Dictionary) -> Dictionary:
+	if not is_host or not session_active:
+		return {"ok":false,"message":"Только мастер может редактировать сундук."}
+	var result := World.chest_command(world_state,1,target,op,args)
+	if result.get("ok",false):
+		_sync_world()
+	return result
+
+func request_chest(target: String,op: String,item: String = "",token: int = 0) -> Error:
+	if not session_active or not _client_registered() or Combat.active(world_state):
+		return ERR_UNAVAILABLE
+	return rpc_id(1,"_chest_request",target,op,item,token)
+
+@rpc("any_peer","call_remote","reliable")
+func _chest_request(target: String,op: String,item: String,token: int) -> void:
+	if not is_host or not session_active:
+		return
+	var actor := multiplayer.get_remote_sender_id()
+	if actor<=1 or not players.has(actor):
+		return
+	var result := {"ok":false,"message":"Действие недоступно."}
+	var now := Time.get_ticks_msec()
+	if target.length()<=96 and item.length()<=64 and op in ["open","pick","take"] and now-int(explore_last.get(actor,-10000))>=350:
+		explore_last[actor] = now
+		result = World.chest_command(world_state,actor,target,op,{"item":item})
+		if result.get("ok",false):
+			_sync_world()
+	_chest_response.rpc_id(actor,target,result,token)
+
+@rpc("authority","call_remote","reliable")
+func _chest_response(target: String,result: Dictionary,token: int) -> void:
+	if not is_host and session_active:
+		chest_result.emit(target,result,token)
+
+func update_quests(op: String,id: String = "",title: String = "",description: String = "") -> bool:
+	if not is_host or not session_active or not World.quest_command(world_state,op,id,title,description):
+		return false
+	_sync_world()
+	return true
+
 
 # Single server-owned command path; a stale card click cannot spend a later turn.
 func combat_command(op: String,a: String = "",b: String = "") -> Error:

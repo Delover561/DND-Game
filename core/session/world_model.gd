@@ -1,4 +1,6 @@
 extends RefCounted
+const NPC = preload("res://core/session/npc_dialogue.gd")
+const Chest = preload("res://core/session/chest_data.gd")
 ## Pure world-state model. Only the server changes it during a session.
 const WIDTH := 24 # Legacy/default canvas dimensions for old saves.
 const HEIGHT := 16
@@ -196,12 +198,38 @@ const CREATURE_CATEGORIES := [
 const TEAMS := ["ally","enemy","neutral"]
 const CLASS_ASSET := {"warrior":"warrior","mage":"mage","rogue":"rogue","cleric":"cleric","ranger":"rogue","paladin":"warrior"}
 const MAP_FILE := "user://world_maps/last_map.cfg"
+const PREPARED_MAP_FILE := "user://world_maps/prepared_map.cfg"
+const MAX_SPAWNS := 7
 
 static func empty() -> Dictionary:
-	return {"entities":{},"journal":[],"width":WIDTH,"height":HEIGHT,"fog":{}}
+	return {"entities":{},"journal":[],"width":WIDTH,"height":HEIGHT,"fog":{},"quests":[],"spawns":{}}
 
 static func dimensions(state: Dictionary) -> Vector2i:
 	return Vector2i(clampi(int(state.get("width",WIDTH)),MIN_MAP,MAX_MAP),clampi(int(state.get("height",HEIGHT)),MIN_MAP,MAX_MAP))
+
+static func spawn_point(state: Dictionary,slot: int,cell: Vector2i) -> bool:
+	if slot<1 or slot>MAX_SPAWNS:
+		return false
+	var points: Dictionary = state.get("spawns",{})
+	if cell==Vector2i(-1,-1):
+		points.erase(slot)
+	else:
+		if not valid_cell(cell,state) or not area_free(state,cell,Vector2i.ONE):
+			return false
+		for other in points:
+			if int(other)!=slot and points[other]==cell:
+				return false
+		points[slot] = cell
+	state["spawns"] = points
+	return true
+
+static func clean_spawns(state: Dictionary,raw: Variant) -> Dictionary:
+	var points := {}
+	if raw is Dictionary:
+		for key in raw:
+			if key is int and key>=1 and key<=MAX_SPAWNS and raw[key] is Vector2i and valid_cell(raw[key],state) and not points.values().has(raw[key]):
+				points[key] = raw[key]
+	return points
 
 static func valid_cell(cell: Vector2i,state: Dictionary = {}) -> bool:
 	var dims := dimensions(state)
@@ -226,6 +254,41 @@ static func fog_area(state: Dictionary,a: Vector2i,b: Vector2i,dark: bool) -> bo
 
 static func fogged(state: Dictionary,cell: Vector2i) -> bool:
 	return state.get("fog",{}).has(cell)
+
+# Personal vision for players; viewer 0 is the master overview.
+# Fog remains painted on the map; leaving the radius hides it again.
+const VISION_RADIUS := 3
+
+static func obscured(state: Dictionary,cell: Vector2i,viewer: int = 0) -> bool:
+	if not fogged(state,cell):
+		return false
+	for e in state.get("entities",{}).values():
+		if not e.get("player",false) or e.get("hidden",false) or int(e.get("hp",0))<=0 or (viewer>0 and int(e.get("owner",0))!=viewer):
+			continue
+		var center := Vector2(e["cell"])+(Vector2(footprint(e))-Vector2.ONE)*0.5
+		if center.distance_squared_to(Vector2(cell))<=float(VISION_RADIUS*VISION_RADIUS):
+			return false
+	return true
+
+# Display positions can be interpolated during a walk. This lets cloud edges
+# follow moving figures, while the host's snapshots use authoritative cells.
+static func obscured_cells(state: Dictionary,positions: Dictionary = {},viewer: int = 0) -> Dictionary:
+	var cells: Dictionary = state.get("fog",{}).duplicate()
+	if cells.is_empty():
+		return cells
+	for id in state.get("entities",{}):
+		var e: Dictionary = state["entities"][id]
+		if not e.get("player",false) or e.get("hidden",false) or int(e.get("hp",0))<=0 or (viewer>0 and int(e.get("owner",0))!=viewer):
+			continue
+		var center := Vector2(positions.get(id,Vector2(e["cell"])))+(Vector2(footprint(e))-Vector2.ONE)*0.5
+		var lo := Vector2i(floori(center.x)-VISION_RADIUS,floori(center.y)-VISION_RADIUS)
+		var hi := Vector2i(ceili(center.x)+VISION_RADIUS,ceili(center.y)+VISION_RADIUS)
+		for y in range(lo.y,hi.y+1):
+			for x in range(lo.x,hi.x+1):
+				var cell := Vector2i(x,y)
+				if center.distance_squared_to(Vector2(cell))<=float(VISION_RADIUS*VISION_RADIUS):
+					cells.erase(cell)
+	return cells
 
 static func clean_fog(state: Dictionary,raw: Variant) -> Dictionary:
 	var result := {}
@@ -293,15 +356,19 @@ static func resize_map(state: Dictionary,width: int,height: int) -> bool:
 	state["width"] = width
 	state["height"] = height
 	state["fog"] = clean_fog(state,state.get("fog",{}))
+	state["spawns"] = clean_spawns(state,state.get("spawns",{}))
 	return true
 
 static func entity(asset: String, cell: Vector2i) -> Dictionary:
 	if not CATALOG.has(asset) or cell.x < 0 or cell.y < 0 or cell.x >= MAX_MAP or cell.y >= MAX_MAP:
 		return {}
 	var definition: Dictionary = CATALOG[asset]
-	return {"asset":asset,"kind":definition["kind"],"name":definition["name"],"cell":cell,"owner":0,"player":false,
+	var result := {"asset":asset,"kind":definition["kind"],"name":definition["name"],"cell":cell,"owner":0,"player":false,
 		"hidden":false,"rotation":0,"facing":1,"footprint":default_footprint(asset),"scale":float(definition.get("scale",1.35)),"team":definition.get("team","neutral"),
 		"hp":int(definition.get("hp",0)),"max_hp":int(definition.get("hp",0)),"ac":int(definition.get("ac",0))}
+	if asset in Chest.ASSETS:
+		result["chest"] = Chest.empty()
+	return result
 
 static func from_players(players: Dictionary) -> Dictionary:
 	var state := empty()
@@ -318,6 +385,8 @@ static func from_players(players: Dictionary) -> Dictionary:
 		e["name"] = profile["name"]
 		e["class"] = profile["class"]
 		e["level"] = int(profile.get("level",1))
+		e["speed"] = int(profile.get("speed",30))
+		e["loot"] = {}
 		e["dex_mod"] = floori((float(profile.get("attributes",{}).get("dexterity",10))-10.0)/2.0)
 		e["owner"] = int(peer_id)
 		e["player"] = true
@@ -346,6 +415,279 @@ static func spawn(state: Dictionary,asset: String,cell: Vector2i) -> String:
 	var e := entity(asset,cell)
 	return "" if e.is_empty() else _insert(state,e)
 
+# Cardinal routes for exploration; no turn-based speed cap outside combat.
+# The same algorithm is used for the player's preview and server validation.
+static func player_route(state: Dictionary,id: String,goal: Vector2i) -> Array[Vector2i]:
+	var result: Array[Vector2i] = []
+	var e: Dictionary = state["entities"].get(id,{})
+	if e.is_empty() or not e.get("player",false) or int(e["hp"])<=0 or e.get("hidden",false):
+		return result
+	var start: Vector2i = e["cell"]
+	var extent := footprint(e)
+	var dims := dimensions(state)
+	if start==goal or not valid_cell(goal,state):
+		return result
+	var blocked: Dictionary = {} # Fog is not a physical obstacle.
+	for other in state["entities"]:
+		if str(other)==id:
+			continue
+		var rect := occupied_rect(state["entities"][other])
+		for y in range(rect.position.y,rect.end.y):
+			for x in range(rect.position.x,rect.end.x):
+				blocked[Vector2i(x,y)] = true
+	if goal.x+extent.x>dims.x or goal.y+extent.y>dims.y:
+		return result
+	for y in range(goal.y,goal.y+extent.y):
+		for x in range(goal.x,goal.x+extent.x):
+			if blocked.has(Vector2i(x,y)):
+				return result
+	var frontier: Array[Vector2i] = [start]
+	var previous := {start:start}
+	var cursor := 0
+	while cursor<frontier.size():
+		var current := frontier[cursor]
+		cursor += 1
+		if current==goal:
+			var at := goal
+			while at!=start:
+				result.push_front(at)
+				at = previous[at]
+				if result.size()>200:
+					return []
+			return result
+		for delta in [Vector2i.RIGHT,Vector2i.DOWN,Vector2i.LEFT,Vector2i.UP]:
+			var next: Vector2i = current+delta
+			if previous.has(next) or next.x<0 or next.y<0 or next.x+extent.x>dims.x or next.y+extent.y>dims.y:
+				continue
+			var passable := true
+			for y in range(next.y,next.y+extent.y):
+				for x in range(next.x,next.x+extent.x):
+					if blocked.has(Vector2i(x,y)):
+						passable = false
+			if passable:
+				previous[next] = current
+				frontier.append(next)
+	return result
+
+static func cell_distance(a: Dictionary,b: Dictionary) -> int:
+	var ra := occupied_rect(a)
+	var rb := occupied_rect(b)
+	var dx := maxi(0,maxi(ra.position.x-rb.end.x+1,rb.position.x-ra.end.x+1))
+	var dy := maxi(0,maxi(ra.position.y-rb.end.y+1,rb.position.y-ra.end.y+1))
+	return maxi(dx,dy)
+
+static func can_interact(state: Dictionary,actor: int,target: String,max_range: int = 1) -> bool:
+	var hero: Dictionary = state["entities"].get("hero_%d" % actor,{})
+	var e: Dictionary = state["entities"].get(target,{})
+	return not hero.is_empty() and not e.is_empty() and int(hero.get("owner",0))==actor and int(hero.get("hp",0))>0 and target!="hero_%d"%actor and not e.get("hidden",false) and not obscured(state,e["cell"],actor) and not obscured(state,hero["cell"],actor) and cell_distance(hero,e)<=max_range
+
+static func interaction(state: Dictionary,actor: int,target: String) -> bool:
+	if not can_interact(state,actor,target):
+		return false
+	var hero: Dictionary = state["entities"]["hero_%d"%actor]
+	var e: Dictionary = state["entities"][target]
+	append_log(state,"%s хочет взаимодействовать: %s. Решение за мастером." % [hero["name"],e["name"]])
+	return true
+
+static func edit_dialogue(state: Dictionary,id: String,raw: Dictionary) -> bool:
+	var e: Dictionary = state.get("entities",{}).get(id,{})
+	if e.get("kind")!="creature" or e.get("player",false):
+		return false
+	var config := NPC.clean(raw)
+	if not NPC.valid(config) or (raw.get("enabled",false) and not config["enabled"]):
+		return false
+	# Existing issued quests stay issued until a different graph is saved.
+	var previous: Dictionary = e.get("dialogue",{})
+	if previous.get("nodes",[])==config["nodes"]:
+		config["issued"] = previous.get("issued",{}).duplicate(true)
+	e["dialogue"] = config
+	var sessions: Dictionary = state.get("npc_sessions",{})
+	for actor in sessions.keys():
+		if sessions[actor].get("target")==id:
+			sessions.erase(actor)
+	return true
+
+static func npc_action(state: Dictionary,actor: int,id: String,op: String,value: String = "") -> Dictionary:
+	var denied := {"ok":false,"message":"Разговор недоступен. Подойдите к NPC."}
+	if actor>1 and op=="end":
+		var old_sessions: Dictionary = state.get("npc_sessions",{})
+		if old_sessions.get(actor,{}).get("target")==id:
+			old_sessions.erase(actor)
+		return {"ok":true,"ended":true}
+	if actor<=1 or state.get("combat",{}).get("active",false) or not can_interact(state,actor,id):
+		return denied
+	var e: Dictionary = state["entities"][id]
+	var cfg: Dictionary = e.get("dialogue",{})
+	if not cfg.get("enabled",false):
+		return denied
+	var sessions: Dictionary = state.get("npc_sessions",{})
+	var current: Dictionary = sessions.get(actor,{})
+	if op=="start":
+		current = {"target":id,"node":1,"player_line":"","reply":""}
+	elif current.get("target")!=id or not int(current.get("node",0)) in range(1,NPC.MAX_NODES+1):
+		return denied
+	elif op=="choose":
+		var node: Dictionary = cfg["nodes"][int(current["node"])-1]
+		if not value.is_valid_int() or int(value)<0 or int(value)>=node["options"].size():
+			return denied
+		var option: Dictionary = node["options"][int(value)]
+		current["player_line"] = option["text"]
+		current["reply"] = ""
+		current["node"] = int(option["next"])
+		if current["node"]==0:
+			sessions.erase(actor)
+			return {"ok":true,"ended":true,"message":"Разговор завершён."}
+	elif op=="say":
+		if value.strip_edges().is_empty():
+			return denied
+		current["player_line"] = value.strip_edges().left(240)
+		current["reply"] = ""
+	elif op!="start":
+		return denied
+	sessions[actor] = current
+	state["npc_sessions"] = sessions
+	if op in ["start","choose"]:
+		var number := int(current["node"])
+		var n: Dictionary = cfg["nodes"][number-1]
+		if not str(n["quest"]).is_empty() and not cfg["issued"].has(number):
+			if quest_command(state,"add","",n["quest"],n["description"]):
+				cfg["issued"][number] = true
+	return npc_view(state,actor,id)
+
+static func npc_view(state: Dictionary,actor: int,id: String) -> Dictionary:
+	var current: Dictionary = state.get("npc_sessions",{}).get(actor,{})
+	if current.get("target")!=id or not can_interact(state,actor,id) or state.get("combat",{}).get("active",false):
+		return {"ok":false,"message":"Разговор завершён."}
+	var e: Dictionary = state["entities"][id]
+	var cfg: Dictionary = e.get("dialogue",{})
+	var index := int(current.get("node",0))-1
+	if not cfg.get("enabled",false) or index<0 or index>=cfg["nodes"].size():
+		return {"ok":false,"message":"Разговор завершён."}
+	var node: Dictionary = cfg["nodes"][index]
+	var options: Array[String] = []
+	for option in node["options"]:
+		options.append(str(option["text"]))
+	return {"ok":true,"name":e["name"],"text":node["text"],"options":options,"reply":current.get("reply",""),"player_line":current.get("player_line","")}
+
+static func npc_reply(state: Dictionary,actor: int,id: String,reply: String) -> Dictionary:
+	var result := npc_view(state,actor,id)
+	if not result.get("ok",false) or reply.strip_edges().is_empty():
+		return {"ok":false,"message":"Игрок уже закончил разговор."}
+	state["npc_sessions"][actor]["reply"] = reply.strip_edges().left(480)
+	return npc_view(state,actor,id)
+
+static func chest_command(state: Dictionary,actor: int,id: String,op: String,args: Dictionary = {}) -> Dictionary:
+	var denied := {"ok":false,"message":"Действие недоступно."}
+	if state.get("combat",{}).get("active",false) or id.length()>96:
+		return denied
+	var e: Dictionary = state.get("entities",{}).get(id,{})
+	if not e.get("asset","") in Chest.ASSETS:
+		return denied
+	var data: Dictionary = e.get("chest",Chest.empty())
+	e["chest"] = data
+	if actor==1:
+		match op:
+			"configure":
+				if not args.get("locked") is bool or not args.get("dc") is int or int(args["dc"])<1 or int(args["dc"])>30:
+					return denied
+				data["locked"] = args["locked"]
+				data["opened"] = false
+				data["dc"] = args["dc"]
+				data["attempted"] = {}
+			"add":
+				if not Chest.add(data["items"],args):
+					return {"ok":false,"message":"Не удалось добавить: проверьте название, количество и свободные места."}
+			"remove":
+				if not args.get("item") is String or not data["items"].erase(args["item"]):
+					return denied
+			_:
+				return denied
+		return {"ok":true,"message":"Сундук обновлён."}
+	if actor<=1 or not can_interact(state,actor,id):
+		return {"ok":false,"message":"Подойдите к сундуку на соседнюю клетку."}
+	var hero: Dictionary = state["entities"]["hero_%d"%actor]
+	match op:
+		"open":
+			if data["locked"]:
+				return {"ok":false,"message":"Замок закрыт. Попробуйте взломать."}
+			if not data["opened"]:
+				data["opened"] = true
+				append_log(state,"%s открывает сундук."%hero["name"])
+			return {"ok":true,"message":"Сундук открыт."}
+		"pick":
+			if not data["locked"] or data["attempted"].has(actor):
+				return {"ok":false,"message":"Повторная попытка требует разрешения мастера."}
+			data["attempted"][actor] = true
+			var face := randi_range(1,20)
+			var mod := int(hero.get("dex_mod",0))
+			var dc := int(data["dc"])
+			var passed := face+mod>=dc
+			if passed:
+				data["locked"] = false
+				data["opened"] = true
+			append_log(state,"%s: взлом %d %+d = %d / СЛ %d — %s."%[hero["name"],face,mod,face+mod,dc,"успех" if passed else "неудача"])
+			return {"ok":true,"passed":passed,"face":face,"mod":mod,"dc":dc,"message":"Замок открыт!" if passed else "Замок не поддался."}
+		"take":
+			if not data["opened"] or data["locked"] or not args.get("item") is String or not data["items"].has(args["item"]):
+				return denied
+			var item: Dictionary = data["items"][args["item"]]
+			var loot: Dictionary = hero.get("loot",{})
+			if not Chest.add(loot,item,80):
+				return {"ok":false,"message":"Нет места в сумке добычи."}
+			hero["loot"] = loot
+			data["items"].erase(args["item"])
+			append_log(state,"%s забирает: %s × %d."%[hero["name"],item["name"],item["qty"]])
+			return {"ok":true,"message":"Добыча получена: %s × %d."%[item["name"],item["qty"]]}
+	return denied
+
+static func roll_exploration(state: Dictionary,actor: int,sides: int,count: int,modifier: int) -> bool:
+	var hero: Dictionary = state["entities"].get("hero_%d"%actor,{})
+	if hero.is_empty() or int(hero.get("owner",0))!=actor or sides not in [4,6,8,10,12,20,100] or count<1 or count>10 or absi(modifier)>30:
+		return false
+	var values: Array[int] = []
+	var total := modifier
+	for _i in range(count):
+		var face := randi_range(1,sides)
+		values.append(face)
+		total += face
+	var roll := {"id":Crypto.new().generate_random_bytes(8).hex_encode(),"actor":actor,"sides":sides,"count":count,"modifier":modifier,"values":values,"total":total,"name":hero["name"]}
+	state["last_roll"] = roll
+	var faces := PackedStringArray()
+	for value in values:
+		faces.append(str(value))
+	append_log(state,"%s: %dd%d [%s] %+d = %d" % [hero["name"],count,sides,", ".join(faces),modifier,total])
+	return true
+
+# Only the host calls this mutator; quests are session data, not map scenery.
+static func quest_command(state: Dictionary,op: String,id: String,title: String = "",description: String = "") -> bool:
+	var list: Array = state.get("quests",[])
+	if op=="add":
+		title = title.strip_edges().replace("\n"," ").left(96)
+		description = description.strip_edges().left(480)
+		if title.is_empty() or list.size()>=32:
+			return false
+		list.append({"id":Crypto.new().generate_random_bytes(8).hex_encode(),"title":title,"description":description,"done":false})
+		append_log(state,"Новое задание: "+title)
+	else:
+		var found := false
+		for i in range(list.size()):
+			var q: Dictionary = list[i]
+			if q["id"]!=id:
+				continue
+			if op=="toggle":
+				q["done"] = not q["done"]
+				append_log(state,("Задание выполнено: " if q["done"] else "Задание снова активно: ")+q["title"])
+			elif op=="delete":
+				list.remove_at(i)
+			else:
+				return false
+			found = true
+			break
+		if not found:
+			return false
+	state["quests"] = list
+	return true
+
 static func move(state: Dictionary, id: String, cell: Vector2i, actor: int) -> bool:
 	if not state["entities"].has(id):
 		return false
@@ -357,6 +699,15 @@ static func move(state: Dictionary, id: String, cell: Vector2i, actor: int) -> b
 	if e["cell"] == cell:
 		return false
 	var old_cell: Vector2i = e["cell"]
+	if actor != 1:
+		var route := player_route(state,id,cell)
+		if route.is_empty():
+			return false
+		e["route"] = route
+		e["route_start"] = old_cell
+	else:
+		e.erase("route")
+		e.erase("route_start")
 	if e["kind"] == "creature" and cell.x != old_cell.x:
 		e["facing"] = 1 if cell.x > old_cell.x else -1
 	e["cell"] = cell
@@ -378,6 +729,10 @@ static func duplicate_entity(state: Dictionary,id: String) -> String:
 		return ""
 	var copy := previous.duplicate(true)
 	copy["cell"] = cell
+	if copy.has("chest"):
+		copy["chest"]["attempted"] = {}
+	if copy.has("dialogue"):
+		copy["dialogue"]["issued"] = {}
 	return _insert(state,copy)
 
 # Changes are transactional: geometry changes cannot overlap neighbouring objects.
@@ -435,21 +790,50 @@ static func append_log(state: Dictionary, text: String) -> void:
 	while state["journal"].size() > 40:
 		state["journal"].pop_front()
 
-static func visible_state(state: Dictionary, master: bool) -> Dictionary:
+static func visible_state(state: Dictionary, master: bool, viewer: int = 0) -> Dictionary:
 	var result := empty()
+	if master:
+		result["spawns"] = state.get("spawns",{}).duplicate()
 	result["width"] = dimensions(state).x
 	result["height"] = dimensions(state).y
 	result["fog"] = state.get("fog",{}).duplicate()
+	result["quests"] = state.get("quests",[]).duplicate(true)
+	result["party"] = {}
+	if state.has("last_roll"):
+		result["last_roll"] = state["last_roll"].duplicate(true)
 	for id in state["entities"]:
 		var e: Dictionary = state["entities"][id]
-		if master or not e["hidden"]:
-			result["entities"][id] = e.duplicate(true)
+		var encounter: Dictionary = state.get("combat",{})
+		var in_battle: bool = bool(encounter.get("active",false)) and encounter.get("fighters",{}).has(id)
+		# The party sidebar receives stats, never a hidden ally's location or route.
+		if e.get("player",false):
+			var member := {}
+			for key in ["name","owner","asset","hp","max_hp","class","level","ac","player"]:
+				if e.has(key):
+					member[key] = e[key]
+			result["party"][id] = member
+		var own: bool = e.get("player",false) and (viewer==0 or int(e.get("owner",0))==viewer)
+		if master or own or (not e["hidden"] and (not obscured(state,e["cell"],viewer) or in_battle)):
+			var entity_copy := e.duplicate(true)
+			if not master:
+				if e.has("dialogue"):
+					entity_copy["has_dialogue"] = bool(e["dialogue"].get("enabled",false))
+					entity_copy.erase("dialogue")
+				if e.get("asset","") in Chest.ASSETS:
+					entity_copy["chest"] = Chest.view(e.get("chest",Chest.empty()),viewer,viewer>1 and can_interact(state,viewer,id))
+				if e.get("player",false) and int(e.get("owner",0))!=viewer:
+					entity_copy.erase("loot")
+			result["entities"][id] = entity_copy
 	result["journal"] = state["journal"].duplicate()
 	if state.has("combat"):
 		result["combat"] = state["combat"].duplicate(true)
 	return result
 
-static func save_map(state: Dictionary) -> Error:
+static func save_map(state: Dictionary,path: String = MAP_FILE) -> Error:
+	if path==PREPARED_MAP_FILE:
+		for point in state.get("spawns",{}).values():
+			if not area_free(state,point,Vector2i.ONE):
+				return ERR_INVALID_DATA
 	var folder := ProjectSettings.globalize_path("user://world_maps")
 	var error := DirAccess.make_dir_recursive_absolute(folder)
 	if error != OK and error != ERR_ALREADY_EXISTS:
@@ -460,29 +844,30 @@ static func save_map(state: Dictionary) -> Error:
 		if not e["player"]:
 			entities.append(e.duplicate(true))
 	var config := ConfigFile.new()
-	config.set_value("map","version",3)
+	config.set_value("map","version",4)
+	config.set_value("map","spawns",state.get("spawns",{}))
 	config.set_value("map","fog",state.get("fog",{}))
 	config.set_value("map","width",dimensions(state).x)
 	config.set_value("map","height",dimensions(state).y)
 	config.set_value("map","entities",entities)
-	error = config.save(MAP_FILE+".tmp")
+	error = config.save(path+".tmp")
 	if error != OK:
 		return error
-	return DirAccess.rename_absolute(ProjectSettings.globalize_path(MAP_FILE+".tmp"),ProjectSettings.globalize_path(MAP_FILE))
+	return DirAccess.rename_absolute(ProjectSettings.globalize_path(path+".tmp"),ProjectSettings.globalize_path(path))
 
-static func load_map(state: Dictionary) -> bool:
-	var file := FileAccess.open(MAP_FILE,FileAccess.READ)
+static func load_map(state: Dictionary,path: String = MAP_FILE,spawn_heroes: bool = false) -> bool:
+	var file := FileAccess.open(path,FileAccess.READ)
 	if file == null:
 		return false
 	var length := file.get_length()
 	file.close()
-	if length > 1024*1024:
+	if length > 5*1024*1024:
 		return false
 	var config := ConfigFile.new()
-	if config.load(MAP_FILE) != OK:
+	if config.load(path) != OK:
 		return false
 	var version: Variant = config.get_value("map","version",0)
-	if version not in [1,2,3]:
+	if version not in [1,2,3,4]:
 		return false
 	var raw: Variant = config.get_value("map","entities",[])
 	if not raw is Array or raw.size() > MAX_ENTITIES:
@@ -496,7 +881,7 @@ static func load_map(state: Dictionary) -> bool:
 	next["height"] = height
 	next["journal"] = state["journal"].duplicate()
 	for id in state["entities"]:
-		if state["entities"][id]["player"]:
+		if state["entities"][id]["player"] and not spawn_heroes:
 			var hero: Dictionary = state["entities"][id].duplicate(true)
 			var cell := nearest_free(next,hero["cell"],footprint(hero))
 			if cell.x < 0:
@@ -512,6 +897,12 @@ static func load_map(state: Dictionary) -> bool:
 		var e := entity(value["asset"],cell)
 		if e.is_empty():
 			return false
+		if e.has("chest"):
+			e["chest"] = Chest.clean(value.get("chest",{}))
+		if e["kind"]=="creature" and value.has("dialogue"):
+			var dialogue := NPC.clean(value["dialogue"])
+			if NPC.valid(dialogue):
+				e["dialogue"] = dialogue
 		var raw_size: Variant = value.get("footprint",default_footprint(value["asset"]))
 		if not raw_size is Vector2i or raw_size.x < 1 or raw_size.y < 1 or raw_size.x > MAX_FOOTPRINT or raw_size.y > MAX_FOOTPRINT:
 			return false
@@ -528,7 +919,31 @@ static func load_map(state: Dictionary) -> bool:
 			return false
 		if not update(next,id,{"name":value.get("name",""),"hidden":value.get("hidden",false),"rotation":e["rotation"],"facing":value.get("facing",1),"scale":value.get("scale",e["scale"]),"team":value.get("team","neutral"),"max_hp":value.get("max_hp",1),"ac":value.get("ac",0),"hp":value.get("hp",0)}):
 			return false
+	next["spawns"] = clean_spawns(next,config.get_value("map","spawns",{}))
+	if spawn_heroes:
+		var heroes: Array = []
+		for id in state["entities"]:
+			if state["entities"][id]["player"]:
+				heroes.append(id)
+		# Place explicitly marked heroes first, so default locations cannot steal slots.
+		for pass_index in [0,1]:
+			for i in range(heroes.size()):
+				var marked: bool = next["spawns"].has(i+1)
+				if marked!=(pass_index==0):
+					continue
+				var id: String = heroes[i]
+				var hero: Dictionary = state["entities"][id].duplicate(true)
+				var origin: Vector2i = next["spawns"].get(i+1,Vector2i(9+i%4,8+floori(float(i)/4.0)))
+				var chosen := origin if marked and area_free(next,origin,footprint(hero)) else (Vector2i(-1,-1) if marked else nearest_free(next,origin,footprint(hero)))
+				if chosen.x<0:
+					return false
+				hero["cell"] = chosen
+				hero.erase("route")
+				hero.erase("route_start")
+				next["entities"][id] = hero
 	state["entities"] = next["entities"]
+	state["npc_sessions"] = {}
+	state["spawns"] = next["spawns"]
 	state["width"] = width
 	state["height"] = height
 	state["fog"] = clean_fog(state,config.get_value("map","fog",{}))

@@ -44,7 +44,7 @@ static func start(world: Dictionary,actor: int,enemy: String,hero: String = "") 
 	var e: Dictionary = entities.get(enemy,{})
 	if not valid_fighter(h) or not h.get("player",false) or not valid_fighter(e) or e.get("player",false):
 		return false
-	if actor != 1 and (int(h.get("owner",0)) != actor or e.get("hidden",false) or not nearby(h,e)):
+	if actor != 1 and (int(h.get("owner",0)) != actor or e.get("hidden",false) or World.obscured(world,e["cell"],actor) or World.obscured(world,h["cell"],actor) or not nearby(h,e)):
 		return false
 	var c := {"active":true,"id":Crypto.new().generate_random_bytes(12).hex_encode(),"rev":0,"round":1,"index":0,"order":[],"fighters":{},"initiator":hero if actor != 1 else enemy,"anchor":enemy,"message":""}
 	for id in entities:

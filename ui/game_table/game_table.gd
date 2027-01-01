@@ -4,6 +4,15 @@ const Combat = preload("res://core/session/combat_model.gd")
 const CombatScreen = preload("res://ui/combat/combat_screen.gd")
 const Canvas = preload("res://ui/game_table/map_canvas.gd")
 const MusicPanel = preload("res://ui/game_table/session_music.gd")
+const PlayerHUD = preload("res://ui/game_table/player_hud.gd")
+const ChestWindow = preload("res://ui/game_table/chest_window.gd")
+const Chest = preload("res://core/session/chest_data.gd")
+const NPCWindow = preload("res://ui/game_table/npc_window.gd")
+var npc_window: AcceptDialog
+var npc_button: Button
+var chest_window: AcceptDialog
+var chest_button: Button
+var chest_token := 0
 const GOLD := Color("#e5c181")
 const MUTED := Color("#b9a17c")
 const DARK := Color("#141510")
@@ -97,6 +106,16 @@ class CategoryIcon extends Control:
 				_line([Vector2(3,7),Vector2(8,13),Vector2(13,3),Vector2(18,13),Vector2(23,7),Vector2(21,21),Vector2(5,21),Vector2(3,7)])
 				_line([Vector2(5,24),Vector2(21,24)])
 
+@export var preview_as_player := false
+@export var preparation_mode := false
+var spawn_select: OptionButton
+var spawn_button: Button
+var demo_players: Dictionary = {}
+var player_hud: VBoxContainer
+var quest_dialog: AcceptDialog
+var quest_items: ItemList
+var quest_title: LineEdit
+var quest_description: TextEdit
 var map_layout: VBoxContainer
 var combat_screen: Control
 var fight_button: Button
@@ -164,22 +183,139 @@ var load_dialog: ConfirmationDialog
 
 func _ready() -> void:
 	offline = not NetworkManager.session_active
-	master = offline or NetworkManager.is_host
-	if offline:
-		state = World.from_players({2:{"character":{"class":"warrior","name":"Альрик","hp":12,"max_hp":12,"ac":18}},3:{"character":{"class":"mage","name":"Элира","hp":8,"max_hp":8,"ac":11}}})
+	master = (offline and not preview_as_player) or (not offline and NetworkManager.is_host)
+	if preparation_mode:
+		offline = true
+		master = true
+		state = World.empty()
+		state["width"] = World.NEW_WIDTH
+		state["height"] = World.NEW_HEIGHT
+		if FileAccess.file_exists(World.PREPARED_MAP_FILE):
+			World.load_map(state,World.PREPARED_MAP_FILE)
+	elif offline:
+		demo_players = {2:{"character":{"class":"warrior","name":"Альрик","hp":12,"max_hp":12,"ac":18,"race":"human","speed":30,"attributes":{"strength":16,"dexterity":12,"constitution":14,"intelligence":10,"wisdom":10,"charisma":10}}},3:{"character":{"class":"mage","name":"Элира","hp":8,"max_hp":8,"ac":11,"race":"elf","speed":30}}}
+		if preview_as_player:
+			demo_players[4] = {"character":{"class":"cleric","name":"Бран","hp":10,"max_hp":10,"ac":16,"race":"dwarf","speed":25}}
+		state = World.from_players(demo_players)
 		World.spawn(state,"goblin",Vector2i(16,6))
 		World.spawn(state,"guard",Vector2i(10,12))
+		if preview_as_player:
+			World.spawn(state,"wolf",Vector2i(13,10))
+			World.fog_area(state,Vector2i(20,0),Vector2i(39,9),true)
+			World.quest_command(state,"add","","Дорога к деревне","Найдите путь к деревне и осмотрите окрестности.")
 	else:
 		state = NetworkManager.world_state
 		NetworkManager.world_updated.connect(_network_update)
+		NetworkManager.chest_result.connect(_chest_reply)
+		NetworkManager.npc_result.connect(_npc_result)
+		NetworkManager.npc_notice.connect(_npc_notice)
 		NetworkManager.connection_lost.connect(_connection_lost)
 		NetworkManager.players_updated.connect(_network_update)
 	_build()
 	_refresh()
 	if not master:
-		selected_id = "hero_%d" % NetworkManager.get_local_player_id()
-		board.chosen = selected_id
-		_refresh_properties()
+		_select("hero_%d" % local_peer_id())
+
+func local_peer_id() -> int:
+	return (1 if master else 2) if offline else NetworkManager.get_local_player_id()
+
+func profile_for(peer_id: int) -> Dictionary:
+	var source: Dictionary = demo_players if offline else NetworkManager.players
+	return source.get(peer_id,{}).get("character",{})
+
+func explore(op: String,target: String = "",sides: int = 20,count: int = 1,modifier: int = 0) -> bool:
+	if master or Combat.active(state):
+		return false
+	if offline:
+		var ok := World.interaction(state,local_peer_id(),target) if op=="interact" else (World.roll_exploration(state,local_peer_id(),sides,count,modifier) if op=="roll" else false)
+		if ok:
+			_refresh()
+		return ok
+	return NetworkManager.explore_command(op,target,sides,count,modifier)==OK
+
+func open_npc(id: String) -> void:
+	var e: Dictionary = state["entities"].get(id,{})
+	if Combat.active(state) or e.get("kind")!="creature" or e.get("player",false) or (not master and not World.can_interact(state,local_peer_id(),id)):
+		return
+	if is_instance_valid(npc_window):
+		npc_window.hide()
+		npc_window.queue_free()
+	npc_window = NPCWindow.new()
+	add_child(npc_window)
+	npc_window.setup(self,id)
+	npc_window.present()
+
+func edit_npc(id: String,config: Dictionary) -> bool:
+	if not master:
+		return false
+	if offline:
+		var ok := World.edit_dialogue(state,id,config)
+		if ok: _refresh()
+		return ok
+	return NetworkManager.edit_npc(id,config)
+
+func npc_action(id: String,op: String,value: String) -> bool:
+	if master:
+		return false
+	if offline:
+		var result := World.npc_action(state,local_peer_id(),id,op,value)
+		_refresh()
+		_npc_result(id,result)
+		return true
+	return NetworkManager.request_npc(id,op,value)==OK
+
+func reply_npc(actor: int,id: String,line: String) -> bool:
+	return NetworkManager.reply_npc(actor,id,line) if master and not offline else false
+
+func _npc_notice(actor: int,id: String) -> void:
+	if master and is_instance_valid(status):
+		var who: Dictionary = state["entities"].get("hero_%d"%actor,{})
+		var npc: Dictionary = state["entities"].get(id,{})
+		status.text = "%s ведёт диалог с %s."%[who.get("name","Игрок"),npc.get("name","NPC")]
+
+func _npc_result(id: String,result: Dictionary) -> void:
+	if is_instance_valid(npc_window) and npc_window.target==id:
+		npc_window.receive(result)
+
+func open_chest(id: String) -> void:
+	var e: Dictionary = state.get("entities",{}).get(id,{})
+	if Combat.active(state) or not e.get("asset","") in Chest.ASSETS or (not master and not World.can_interact(state,local_peer_id(),id)):
+		return
+	if is_instance_valid(chest_window):
+		chest_window.hide()
+		chest_window.queue_free()
+	chest_window = ChestWindow.new()
+	add_child(chest_window)
+	chest_window.setup(self,id)
+	chest_window.present()
+
+func chest_edit(id: String,op: String,args: Dictionary) -> Dictionary:
+	if not master:
+		return {"ok":false,"message":"Только мастер может редактировать."}
+	if offline:
+		var result := World.chest_command(state,1,id,op,args)
+		if result.get("ok",false):
+			_refresh()
+		return result
+	return NetworkManager.edit_chest(id,op,args)
+
+func next_chest_token() -> int:
+	chest_token += 1
+	return chest_token
+
+func chest_action(id: String,op: String,item: String,token: int) -> bool:
+	if master or Combat.active(state):
+		return false
+	if offline:
+		var result := World.chest_command(state,local_peer_id(),id,op,{"item":item})
+		_refresh()
+		_chest_reply(id,result,token)
+		return true
+	return NetworkManager.request_chest(id,op,item,token)==OK
+
+func _chest_reply(id: String,result: Dictionary,token: int) -> void:
+	if is_instance_valid(chest_window) and chest_window.target==id and chest_window.request_token==token:
+		chest_window.receive(result)
 
 func _style(bg: Color,outline: Color = BORDER,margin: int = 6) -> StyleBoxFlat:
 	var s := StyleBoxFlat.new()
@@ -220,7 +356,7 @@ func _button(parent: Control,title: String,action: Callable) -> Button:
 	b.pressed.connect(action)
 	return b
 
-func _column(parent: Control,width: int = 0) -> VBoxContainer:
+func _column(parent: Node,width: int = 0) -> VBoxContainer:
 	var node := VBoxContainer.new()
 	node.custom_minimum_size.x = width
 	node.add_theme_constant_override("separation",4)
@@ -251,6 +387,9 @@ func _scroll(parent: Control) -> ScrollContainer:
 
 func _build() -> void:
 	theme = _theme()
+	if not master:
+		_build_player()
+		return
 	var background := ColorRect.new()
 	background.color = DARK
 	add_child(background)
@@ -263,7 +402,7 @@ func _build() -> void:
 	var header := _row(layout)
 	_label(header,"DND-Game",21)
 	_label(header,"ПУЛЬТ МАСТЕРА" if master else "АВАНТЮРИСТ",17)
-	var location := _label(header,"Лесная поляна" + ("  •  Предпросмотр" if offline else ""),15,MUTED)
+	var location := _label(header,"Подготовка приключения" if preparation_mode else "Лесная поляна" + ("  •  Предпросмотр" if offline else ""),15,MUTED)
 	location.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_button(header,"Отряд",func(): left_panel.visible = not left_panel.visible)
 	if master:
@@ -300,6 +439,7 @@ func _build() -> void:
 	board.move_requested.connect(_move)
 	board.place_requested.connect(_place)
 	board.fog_requested.connect(_fog_area)
+	board.spawn_requested.connect(_place_spawn)
 	var tools := _row(center)
 	_button(tools,"Выбор",_selection_mode)
 	camera_mode_button = _button(tools,"Камера",func(): _set_camera_mode(not board.camera_mode))
@@ -312,6 +452,18 @@ func _build() -> void:
 	if not master:
 		fight_button = _button(tools,"Атаковать",_attack_selected)
 		fight_button.disabled = true
+	if preparation_mode:
+		spawn_select = OptionButton.new()
+		for i in range(1,8):
+			spawn_select.add_item("Старт %d"%i,i)
+		tools.add_child(spawn_select)
+		spawn_select.item_selected.connect(func(_index: int):
+			if board.spawn_slot>0:
+				board.spawn_slot = spawn_select.get_selected_id()
+		)
+		spawn_button = _button(tools,"Точка",_toggle_spawn)
+		spawn_button.toggle_mode = true
+		_button(tools,"Снять",_remove_spawn)
 	_button(tools,"Сетка",func(): board.grid_visible = not board.grid_visible)
 	_button(tools,"−",func(): board.set_zoom(board.zoom/1.15))
 	_button(tools,"Вся карта",board.reset_camera)
@@ -320,7 +472,11 @@ func _build() -> void:
 	status.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	var bottom := _panel(center)
 	var log_box := _column(bottom)
-	_label(log_box,"ЖУРНАЛ ПРИКЛЮЧЕНИЯ",15)
+	var journal_header := _row(log_box)
+	var log_title := _label(journal_header,"ЖУРНАЛ ПРИКЛЮЧЕНИЯ",15)
+	log_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	if master and not preparation_mode:
+		_button(journal_header,"Задания",_open_quest_editor)
 	journal = RichTextLabel.new()
 	journal.bbcode_enabled = false
 	journal.custom_minimum_size.y = 68
@@ -360,19 +516,21 @@ func _build() -> void:
 	if master:
 		var battle := _button(commands,"⚔  БОЙ",_open_fight_dialog)
 		battle.custom_minimum_size = Vector2(158,48)
+		battle.visible = not preparation_mode
 		battle.add_theme_font_size_override("font_size",22)
 		battle.add_theme_stylebox_override("normal",_style(Color("#512f24"),Color("#c79b61"),9))
 		battle.add_theme_stylebox_override("hover",_style(Color("#71472e"),GOLD,9))
 		commands.add_child(VSeparator.new())
 		hero_move_button = _button(commands,"Перенос героев",_hero_mode)
 		hero_move_button.toggle_mode = true
+		hero_move_button.visible = not preparation_mode
 		hero_move_button.tooltip_text = "Перетаскивайте фигурки любого игрока; другие объекты не выбираются."
-		fog_dark_button = _button(commands,"Затемнить",_toggle_fog.bind(1))
+		fog_dark_button = _button(commands,"Туман",_toggle_fog.bind(1))
 		fog_light_button = _button(commands,"Открыть",_toggle_fog.bind(2))
 		for b in [fog_dark_button,fog_light_button,hero_move_button]:
 			b.toggle_mode = true
 			b.custom_minimum_size.y = 40
-		fog_dark_button.tooltip_text = "Проведите ЛКМ по прямоугольной области, чтобы скрыть её от игроков."
+		fog_dark_button.tooltip_text = "Проведите ЛКМ по области. Туман скрывает всё за пределами обзора отряда."
 		fog_light_button.tooltip_text = "Проведите ЛКМ по области, чтобы убрать туман."
 		commands.add_child(VSeparator.new())
 	session_music = MusicPanel.new()
@@ -383,6 +541,95 @@ func _build() -> void:
 	add_child(combat_screen)
 	combat_screen.setup(self)
 	combat_screen.hide()
+
+func _build_player() -> void:
+	var bg := ColorRect.new()
+	bg.color = DARK
+	add_child(bg)
+	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	player_hud = PlayerHUD.new()
+	map_layout = player_hud
+	add_child(player_hud)
+	player_hud.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	player_hud.setup(self)
+	board = player_hud.board
+	status = player_hud.status
+	journal = player_hud.journal
+	chat = player_hud.chat
+	fight_button = player_hud.fight_button
+	session_music = player_hud.session_music
+	# Legacy editor properties must never be shown to an adventurer.
+	right_panel = PanelContainer.new()
+	add_child(right_panel)
+	right_panel.hide()
+	combat_screen = CombatScreen.new()
+	add_child(combat_screen)
+	combat_screen.setup(self)
+	combat_screen.hide()
+
+func _open_quest_editor() -> void:
+	if not master:
+		return
+	if is_instance_valid(quest_dialog):
+		quest_dialog.popup_centered()
+		return
+	quest_dialog = AcceptDialog.new()
+	quest_dialog.title = "Задания отряда"
+	quest_dialog.ok_button_text = "Закрыть"
+	add_child(quest_dialog)
+	quest_dialog.confirmed.connect(quest_dialog.queue_free)
+	quest_dialog.canceled.connect(quest_dialog.queue_free)
+	var col := _column(quest_dialog,460)
+	quest_items = ItemList.new()
+	quest_items.custom_minimum_size = Vector2(460,160)
+	col.add_child(quest_items)
+	var row := _row(col)
+	_button(row,"Выполнено / активно",_quest_edit.bind("toggle"))
+	_button(row,"Удалить",_quest_edit.bind("delete"))
+	_label(col,"Название задания",14)
+	quest_title = LineEdit.new()
+	quest_title.max_length = 96
+	quest_title.placeholder_text = "Например, дорога к деревне"
+	col.add_child(quest_title)
+	_label(col,"Описание",14)
+	quest_description = TextEdit.new()
+	quest_description.custom_minimum_size.y = 90
+	col.add_child(quest_description)
+	_button(col,"Выдать задание отряду",_quest_edit.bind("add"))
+	_refresh_quest_editor()
+	quest_dialog.popup_centered()
+
+func _refresh_quest_editor() -> void:
+	if not is_instance_valid(quest_dialog) or not is_instance_valid(quest_items):
+		return
+	var selected := quest_items.get_selected_items()
+	var old := "" if selected.is_empty() else str(quest_items.get_item_metadata(selected[0]))
+	quest_items.clear()
+	for q in state.get("quests",[]):
+		var i := quest_items.add_item(("✓ " if q["done"] else "○ ")+str(q["title"]))
+		quest_items.set_item_metadata(i,q["id"])
+		quest_items.set_item_tooltip(i,str(q.get("description","")))
+		if str(q["id"])==old:
+			quest_items.select(i)
+
+func _quest_edit(op: String) -> void:
+	if not master or not is_instance_valid(quest_dialog):
+		return
+	var id := ""
+	if op!="add":
+		var selected := quest_items.get_selected_items()
+		if selected.is_empty():
+			return
+		id = str(quest_items.get_item_metadata(selected[0]))
+	var ok := World.quest_command(state,op,id,quest_title.text,quest_description.text) if offline else NetworkManager.update_quests(op,id,quest_title.text,quest_description.text)
+	if ok:
+		if op=="add":
+			quest_title.clear()
+			quest_description.clear()
+		if offline:
+			_refresh()
+	else:
+		status.text = "Не удалось изменить задание."
 
 func _build_object_library(tabs: TabContainer) -> void:
 	library = VBoxContainer.new()
@@ -636,6 +883,8 @@ func _build_properties(parent: Control) -> void:
 	edit_cells_y = _spin(props,"Длина (кл.)",1,World.MAX_FOOTPRINT,1,"footprint_y")
 	edit_scale = _spin(props,"Видимый масштаб",0.5,4,0.1,"scale")
 	edit_rotation = _spin(props,"Поворот",0,360,90,"rotation")
+	chest_button = _button(props,"Содержимое сундука",func(): open_chest(selected_id))
+	npc_button = _button(props,"Диалог NPC",func(): open_npc(selected_id))
 	var actions := _row(props)
 	_button(actions,"Копировать",_duplicate)
 	_button(actions,"Удалить",_delete)
@@ -653,9 +902,16 @@ func _refresh() -> void:
 		var dims := World.dimensions(state)
 		map_size_button.text = "Карта %d×%d" % [dims.x,dims.y]
 	_refresh_roster()
+	if is_instance_valid(player_hud):
+		player_hud.refresh(state,selected_id)
+	_refresh_quest_editor()
 	journal.text = "\n".join(PackedStringArray(state["journal"]))
 	_refresh_properties()
 	_refresh_battle()
+	if is_instance_valid(chest_window):
+		chest_window.refresh(state)
+	if is_instance_valid(npc_window):
+		npc_window.refresh(state)
 	_refresh_attack()
 
 func _show_roster(show_enemies: bool) -> void:
@@ -761,6 +1017,10 @@ func _refresh_properties() -> void:
 		selected_id = ""
 		return
 	editing = true
+	if is_instance_valid(chest_button):
+		chest_button.visible = e.get("asset","") in Chest.ASSETS
+	if is_instance_valid(npc_button):
+		npc_button.visible = e.get("kind")=="creature" and not e.get("player",false)
 	property_title.text = str(e["name"])
 	edit_name.text = str(e["name"])
 	edit_hidden.set_pressed_no_signal(bool(e["hidden"]))
@@ -786,6 +1046,10 @@ func _select(id: String) -> void:
 	selected_id = id
 	board.chosen = id
 	board.placement = ""
+	if is_instance_valid(player_hud):
+		if id!="hero_%d"%local_peer_id() and board.player_move_mode:
+			board.set_player_move_mode(false)
+		player_hud.refresh_selection(id)
 	_refresh_properties()
 	_refresh_attack()
 
@@ -796,12 +1060,37 @@ func _sync_tool_buttons() -> void:
 		hero_move_button.set_pressed_no_signal(board.hero_only)
 
 func _selection_mode() -> void:
+	board.spawn_slot = 0
+	if is_instance_valid(spawn_button):
+		spawn_button.set_pressed_no_signal(false)
 	_set_camera_mode(false)
 	board.set_fog_mode(0)
 	board.hero_only = false
 	board.placement = ""
 	_sync_tool_buttons()
 	status.text = "Выберите фигурку или объект. Перетаскивайте для перемещения."
+
+func _toggle_spawn() -> void:
+	var enable: bool = board.spawn_slot==0
+	_selection_mode()
+	if enable:
+		board.spawn_slot = spawn_select.get_selected_id()
+		spawn_button.set_pressed_no_signal(true)
+		status.text = "Нажмите свободную клетку: старт игрока %d."%board.spawn_slot
+
+func _place_spawn(slot: int,cell: Vector2i) -> void:
+	if not preparation_mode:
+		return
+	if World.spawn_point(state,slot,cell):
+		_refresh()
+		status.text = "Старт %d установлен."%slot
+	else:
+		status.text = "Клетка занята, выберите свободное место."
+
+func _remove_spawn() -> void:
+	if preparation_mode:
+		World.spawn_point(state,spawn_select.get_selected_id(),Vector2i(-1,-1))
+		_refresh()
 
 func _grab_hero(id: String) -> void:
 	_selection_mode()
@@ -826,7 +1115,7 @@ func _toggle_fog(mode: int) -> void:
 	board.set_fog_mode(next)
 	_sync_tool_buttons()
 	if next != 0:
-		status.text = ("Затемнение" if next == 1 else "Открытие") + ": зажмите ЛКМ и выделите клетки. Повторное нажатие выключает режим."
+		status.text = ("Туман" if next == 1 else "Открытие") + ": зажмите ЛКМ и выделите клетки. Повторное нажатие выключает режим."
 
 func _fog_area(a: Vector2i,b: Vector2i,dark: bool) -> void:
 	if not master or Combat.active(state):
@@ -834,7 +1123,7 @@ func _fog_area(a: Vector2i,b: Vector2i,dark: bool) -> void:
 	var ok := World.fog_area(state,a,b,dark) if offline else NetworkManager.set_world_fog(a,b,dark)
 	if ok and offline:
 		_refresh()
-	status.text = ("Зона затемнена." if dark else "Зона открыта.") if ok else "Не удалось изменить туман."
+	status.text = ("Туман наложен. Обзор героев: 3 клетки." if dark else "Зона открыта.") if ok else "Не удалось изменить туман."
 
 func _set_camera_mode(enabled: bool) -> void:
 	board.set_camera_mode(enabled)
@@ -872,7 +1161,7 @@ func _place(asset: String,cell: Vector2i) -> void:
 func _move(id: String,cell: Vector2i) -> void:
 	var ok: bool
 	if offline:
-		ok = World.move(state,id,cell,1)
+		ok = World.move(state,id,cell,local_peer_id())
 		if ok: _refresh()
 	else:
 		ok = NetworkManager.move_world_entity(id,cell) == OK
@@ -984,8 +1273,8 @@ func _apply_map_size() -> void:
 		status.text = "Нельзя уменьшить карту: часть объектов или героев находится за новыми границами."
 
 func _save_map() -> void:
-	var error := World.save_map(state) if offline else NetworkManager.save_world_map()
-	status.text = "Карта сохранена локально." if error == OK else "Не удалось сохранить карту."
+	var error := World.save_map(state,World.PREPARED_MAP_FILE if preparation_mode else World.MAP_FILE) if offline else NetworkManager.save_world_map()
+	status.text = ("Подготовленная карта сохранена." if preparation_mode else "Карта сохранена локально.") if error == OK else ("Не удалось сохранить: проверьте свободные точки старта." if preparation_mode else "Не удалось сохранить карту.")
 
 func _confirm_load() -> void:
 	if load_dialog == null:
@@ -997,7 +1286,7 @@ func _confirm_load() -> void:
 	load_dialog.popup_centered()
 
 func _load_map() -> void:
-	var ok := World.load_map(state) if offline else NetworkManager.load_world_map()
+	var ok := World.load_map(state,World.PREPARED_MAP_FILE if preparation_mode else World.MAP_FILE) if offline else NetworkManager.load_world_map()
 	if ok:
 		_select("")
 		if offline: _refresh()
@@ -1007,7 +1296,7 @@ func _send_chat() -> void:
 	if chat.text.strip_edges().is_empty():
 		return
 	if offline:
-		World.append_log(state,"Мастер: "+chat.text)
+		World.append_log(state,("Мастер" if master else str(profile_for(local_peer_id()).get("name","Авантюрист")))+": "+chat.text)
 		_refresh()
 	else:
 		if NetworkManager.send_world_chat(chat.text) != OK:
@@ -1035,21 +1324,23 @@ func _connection_lost() -> void:
 
 func _refresh_battle() -> void:
 	if not is_instance_valid(combat_screen): return
-	combat_screen.refresh(state,1 if master else NetworkManager.get_local_player_id())
+	combat_screen.refresh(state,local_peer_id())
 	map_layout.visible = not combat_screen.visible
+	if combat_screen.visible and is_instance_valid(player_hud):
+		player_hud.close_popups()
 	if not Combat.active(state) and state.has("combat"):
 		status.text = str(state["combat"].get("message","Бой завершён."))
 
 func _refresh_attack() -> void:
 	if fight_button == null: return
 	var e: Dictionary = state.get("entities",{}).get(selected_id,{})
-	var own: Dictionary = state.get("entities",{}).get(Combat.hero_id(NetworkManager.get_local_player_id()),{})
-	fight_button.disabled = not Combat.valid_fighter(e) or e.get("player",false) or not Combat.valid_fighter(own) or not Combat.nearby(own,e)
+	var own: Dictionary = state.get("entities",{}).get(Combat.hero_id(local_peer_id()),{})
+	fight_button.disabled = not Combat.valid_fighter(e) or e.get("player",false) or not Combat.valid_fighter(own) or not Combat.nearby(own,e) or e.get("hidden",false) or World.obscured(state,e.get("cell",Vector2i(-1,-1)),local_peer_id()) or World.obscured(state,own.get("cell",Vector2i(-1,-1)),local_peer_id())
 	fight_button.tooltip_text = "Выберите противника в радиусе 6 клеток."
 
 func _combat_command(op: String,a: String = "",b: String = "") -> void:
 	if offline:
-		if Combat.command(state,1,op,a,b):
+		if Combat.command(state,local_peer_id(),op,a,b):
 			_refresh()
 		else:
 			status.text = "Действие недоступно."
