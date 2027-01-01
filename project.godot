@@ -23,6 +23,8 @@ config/features=PackedStringArray("4.8", "GL Compatibility")
 
 GraphicsConfig="*res://ui/settings/graphics_config.gd"
 AudioManager="*res://core/audio/audio_manager.gd"
+NetworkManager="*res://core/network/network_manager.gd"
+InterfaceManager="*res://core/interface/interface_manager.gd"
 
 [display]
 
