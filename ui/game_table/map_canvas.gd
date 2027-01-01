@@ -4,11 +4,14 @@ signal selected(id: String)
 signal place_requested(asset: String, cell: Vector2i)
 signal move_requested(id: String, cell: Vector2i)
 signal fog_requested(a: Vector2i,b: Vector2i,dark: bool)
+signal spawn_requested(slot: int,cell: Vector2i)
+var spawn_slot := 0
 const Motion = preload("res://ui/components/creature_motion.gd")
 const RigPool = preload("res://ui/components/creature_rig_pool.gd")
 var rig_pool = RigPool.new()
 const World = preload("res://core/session/world_model.gd")
 const GOLD := Color("#e5c181")
+const FogShader = preload("res://ui/game_table/fog_clouds.gdshader")
 const TEAMS := {"ally":Color("#86ab78"),"enemy":Color("#c86559"),"neutral":Color("#d5aa5e")}
 var state: Dictionary = World.empty()
 var displayed: Dictionary = {}
@@ -78,6 +81,9 @@ var camera_mode := false
 var fog_mode := 0 # 0 select, 1 darken, 2 reveal
 var fog_start := Vector2i(-1,-1)
 var hero_only := false
+var player_move_mode := false
+var route_cell := Vector2i(-999,-999)
+var route_cache: Array[Vector2i] = []
 var pan_button: int = 0
 var pan_start := Vector2.ZERO
 var pan_last := Vector2.ZERO
@@ -85,6 +91,13 @@ var pan_moved := false
 const CAMERA_SPEED := 620.0
 const PAN_THRESHOLD := 4.0
 var hover_cell := Vector2i(-1,-1)
+var fog_layer: ColorRect
+var fog_marks: Control
+var fog_material: ShaderMaterial
+var fog_texture: ImageTexture
+var cloud_cells: Dictionary = {}
+var fog_dimensions := Vector2i.ZERO
+var fog_clock := 0.0
 
 func _ready() -> void:
 	clip_contents = true
@@ -93,11 +106,64 @@ func _ready() -> void:
 	focus_mode = Control.FOCUS_CLICK
 	resized.connect(_clamp_pan)
 	custom_minimum_size = Vector2(280,300)
+	_build_fog_visual()
 	if ResourceLoader.exists("res://assets/world/forest_clearing.png"):
 		background = load("res://assets/world/forest_clearing.png")
 	if ResourceLoader.exists("res://assets/world/props_atlas.png"):
 		atlas = load("res://assets/world/props_atlas.png")
 	queue_redraw()
+
+func _build_fog_visual() -> void:
+	fog_layer = ColorRect.new()
+	fog_layer.name = "AnimatedCloudFog"
+	fog_layer.mouse_filter = MOUSE_FILTER_IGNORE
+	fog_layer.color = Color.WHITE
+	fog_material = ShaderMaterial.new()
+	fog_material.shader = FogShader
+	fog_material.set_shader_parameter("master_opacity",0.25 if master else 1.0)
+	fog_layer.material = fog_material
+	add_child(fog_layer)
+	fog_layer.hide()
+	# This overlay draws tool marks and routes above fog. It never captures input.
+	fog_marks = Control.new()
+	fog_marks.name = "FogToolMarks"
+	fog_marks.mouse_filter = MOUSE_FILTER_IGNORE
+	add_child(fog_marks)
+	fog_marks.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	fog_marks.draw.connect(_draw_fog_marks)
+
+func _position_fog() -> void:
+	if not is_instance_valid(fog_layer):
+		return
+	fog_layer.position = _origin()
+	fog_layer.size = Vector2(World.dimensions(state))*_scale()
+
+func _refresh_fog_visual(force: bool = false) -> void:
+	if not is_instance_valid(fog_layer):
+		return
+	var dims := World.dimensions(state)
+	var next := World.obscured_cells(state,displayed,0 if master else local_id)
+	if not force and next==cloud_cells and fog_dimensions==dims:
+		return
+	cloud_cells = next
+	fog_layer.visible = not cloud_cells.is_empty()
+	if cloud_cells.is_empty():
+		fog_dimensions = dims
+		return
+	var image := Image.create_empty(dims.x,dims.y,false,Image.FORMAT_R8)
+	image.fill(Color.BLACK)
+	for cell in cloud_cells:
+		if World.valid_cell(cell,state):
+			image.set_pixel(cell.x,cell.y,Color.WHITE)
+	if fog_texture==null or fog_texture.get_size()!=Vector2(dims):
+		fog_texture = ImageTexture.create_from_image(image)
+	else:
+		fog_texture.update(image)
+	fog_dimensions = dims
+	fog_material.set_shader_parameter("fog_mask",fog_texture)
+	fog_material.set_shader_parameter("map_cells",Vector2(dims))
+	fog_material.set_shader_parameter("master_opacity",0.25 if master else 1.0)
+	_position_fog()
 
 func image_for(asset: String) -> Texture2D:
 	if textures.has(asset):
@@ -132,6 +198,7 @@ func image_for(asset: String) -> Texture2D:
 func update_state(next: Dictionary) -> void:
 	var old_dimensions := World.dimensions(state)
 	state = next.duplicate(true)
+	route_cell = Vector2i(-999,-999)
 	rig_pool.sync(self,state["entities"])
 	if old_dimensions != World.dimensions(state):
 		reset_camera()
@@ -147,13 +214,20 @@ func update_state(next: Dictionary) -> void:
 			var goal:=Vector2(state["entities"][id]["cell"])
 			var previous: Dictionary=walking.get(id,{})
 			if displayed[id].distance_to(goal)>0.001 and previous.get("goal")!=goal:
-				walking[id]={"from":displayed[id],"goal":goal,"elapsed":0.0,"duration":clampf(displayed[id].distance_to(goal)/3.7,0.32,2.8)}
+				var track := {"from":displayed[id],"goal":goal,"elapsed":0.0,"duration":clampf(displayed[id].distance_to(goal)/3.7,0.32,2.8)}
+				var e: Dictionary = state["entities"][id]
+				var cells: Array = e.get("route",[])
+				if not cells.is_empty() and Vector2(cells[-1])==goal and Vector2(e.get("route_start",goal)).distance_to(displayed[id])<0.15:
+					track["points"] = cells.duplicate()
+					track["duration"] = clampf(float(cells.size())/4.0,0.32,10.0)
+				walking[id]=track
 			elif displayed[id].distance_to(goal)<=0.001 and previous.get("goal")!=goal:
 				walking.erase(id)
 	if not state["entities"].has(chosen):
 		chosen = ""
 	if not pressed_entity.is_empty() and not state["entities"].has(pressed_entity):
 		_clear_entity_press()
+	_refresh_fog_visual(true)
 	queue_redraw()
 
 func _scale() -> float:
@@ -187,6 +261,7 @@ func _clamp_pan() -> void:
 	var pixels := Vector2(World.dimensions(state))*_scale()
 	var limit := ((pixels-size)*0.5).max(Vector2.ZERO)
 	pan = Vector2(clampf(pan.x,-limit.x,limit.x),clampf(pan.y,-limit.y,limit.y))
+	_position_fog()
 	queue_redraw()
 
 func pan_camera(delta: Vector2) -> void:
@@ -216,6 +291,21 @@ func _clear_entity_press() -> void:
 	dragging = ""
 	drag_offset = Vector2i.ZERO
 
+func set_player_move_mode(enabled: bool) -> void:
+	player_move_mode = enabled and not master
+	route_cell = Vector2i(-999,-999)
+	route_cache.clear()
+	if player_move_mode:
+		set_camera_mode(false)
+		chosen = "hero_%d"%local_id
+	queue_redraw()
+
+func _route_to(cell: Vector2i) -> Array[Vector2i]:
+	if route_cell!=cell:
+		route_cell = cell
+		route_cache = World.player_route(state,"hero_%d"%local_id,cell)
+	return route_cache
+
 func set_fog_mode(mode: int) -> void:
 	fog_mode = mode if master else 0
 	fog_start = Vector2i(-1,-1)
@@ -230,6 +320,7 @@ func set_fog_mode(mode: int) -> void:
 func set_camera_mode(enabled: bool) -> void:
 	camera_mode = enabled
 	if enabled:
+		player_move_mode = false
 		fog_mode = 0
 		fog_start = Vector2i(-1,-1)
 		hero_only = false
@@ -297,18 +388,34 @@ func _process(delta: float) -> void:
 	if not pressed_entity.is_empty() and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 		_clear_entity_press()
 	_keyboard_camera(delta)
+	var was_walking := not walking.is_empty()
 	for id in walking.keys():
 		var track: Dictionary=walking[id]
 		track["elapsed"]=minf(float(track["duration"]),float(track["elapsed"])+delta)
 		var p:=float(track["elapsed"])/float(track["duration"])
 		var from: Vector2=track["from"]
-		displayed[id]=from.lerp(Vector2(track["goal"]),smoothstep(0.0,1.0,p))
+		var points: Array = track.get("points",[])
+		if points.is_empty():
+			displayed[id]=from.lerp(Vector2(track["goal"]),smoothstep(0.0,1.0,p))
+		else:
+			var progress := p*points.size()
+			var segment := mini(points.size()-1,floori(progress))
+			var a: Vector2 = from if segment==0 else Vector2(points[segment-1])
+			var b := Vector2(points[segment])
+			displayed[id] = a.lerp(b,clampf(progress-segment,0.0,1.0))
 		if p>=1.0:
 			displayed[id]=track["goal"]
 			walking.erase(id)
+	if was_walking and not state.get("fog",{}).is_empty():
+		fog_clock += delta
+		if fog_clock>=0.045 or walking.is_empty():
+			fog_clock = 0.0
+			_refresh_fog_visual()
 	if is_visible_in_tree():
 		var pointer := get_local_mouse_position()
 		hover_cell = _cell_at(pointer) if Rect2(Vector2.ZERO,size).has_point(pointer) and not pan_active and not camera_mode else Vector2i(-1,-1)
+		if is_instance_valid(fog_marks):
+			fog_marks.queue_redraw()
 		queue_redraw()
 
 func _ellipse(point: Vector2, width: float, color: Color, outline: bool = false) -> void:
@@ -413,7 +520,15 @@ func _paint_ground_shadows(order: Array,scale_value: float) -> void:
 			_contact_shadows(e["asset"],feet,extent,opacity,rotation,flipped)
 
 func _concealed(e: Dictionary) -> bool:
-	return not master and World.fogged(state,e["cell"])
+	if master:
+		return false
+	if e.get("player",false):
+		var owner := int(e.get("owner",0))
+		if owner==local_id:
+			return false
+		var cell := Vector2i(Vector2(displayed.get("hero_%d"%owner,e["cell"])).round())
+		return cloud_cells.has(cell) or cloud_cells.has(e["cell"])
+	return cloud_cells.has(e["cell"])
 
 func _draw() -> void:
 	draw_rect(Rect2(Vector2.ZERO,size),Color("#101410"))
@@ -442,9 +557,9 @@ func _draw() -> void:
 	if state["entities"].has(chosen) and not _concealed(state["entities"][chosen]):
 		var selected: Dictionary = state["entities"][chosen]
 		selected_area = _screen_area(selected["cell"],World.footprint(selected))
-		draw_rect(selected_area,Color(0.35,0.65,0.95,0.18))
-		draw_rect(selected_area,Color("#91c8ff"),false,2.0)
-	if fog_mode == 0 and World.valid_cell(hover_cell,state):
+		draw_rect(selected_area,Color(0.35,0.65,0.95,0.18) if master else Color(0.89,0.72,0.34,0.13))
+		draw_rect(selected_area,Color("#91c8ff") if master else GOLD,false,2.0)
+	if fog_mode == 0 and World.valid_cell(hover_cell,state) and (master or (not dragging.is_empty() and not player_move_mode)):
 		var preview_size := Vector2i.ONE
 		var preview_cell := hover_cell
 		var allowed := true
@@ -486,7 +601,7 @@ func _draw() -> void:
 			team.a = opacity
 			_ellipse(feet,scale_value*0.39*maxi(World.footprint(e).x,World.footprint(e).y),team,true)
 		if id == chosen:
-			_ellipse(feet,scale_value*0.48*maxi(World.footprint(e).x,World.footprint(e).y),Color("#91c8ff"),true)
+			_ellipse(feet,scale_value*0.48*maxi(World.footprint(e).x,World.footprint(e).y),Color("#91c8ff") if master else GOLD,true)
 		var texture := image_for(e["asset"])
 		if texture != null:
 			var tint := Color(1,1,1,opacity)
@@ -508,7 +623,7 @@ func _draw() -> void:
 		else:
 			draw_circle(feet-Vector2(0,scale_value*0.28),scale_value*0.29,Color(0.32,0.25,0.16,opacity))
 			draw_string(ThemeDB.fallback_font,feet-Vector2(scale_value*0.22,scale_value*0.21),str(e["name"]).left(1),HORIZONTAL_ALIGNMENT_LEFT,-1,16,GOLD)
-		if is_creature:
+		if is_creature and master:
 			var hp := int(e["hp"])
 			var max_hp := maxi(1,int(e["max_hp"]))
 			var coverage := World.footprint(e)
@@ -525,7 +640,7 @@ func _draw() -> void:
 				draw_string(font,point,caption,HORIZONTAL_ALIGNMENT_LEFT,-1,13,GOLD)
 
 	# Outlines are drawn last, so a tall roof cannot hide the occupied cells.
-	if selected_area.has_area():
+	if selected_area.has_area() and master:
 		draw_rect(selected_area,Color(0.57,0.78,1.0,0.72),false,1.5)
 	if preview.has_area():
 		draw_rect(preview,preview_color,false,2.0)
@@ -544,22 +659,45 @@ func _draw() -> void:
 			var feet := _entity_feet(hero,Vector2(hover_cell-drag_offset))
 			var ghost := sprite_rect(hero["asset"],feet,_visual_extent(hero,scale_value))
 			draw_texture_rect(texture,ghost,false,Color(1.0,1.0,1.0,0.55))
-	_draw_fog()
+	
 
-func _draw_fog() -> void:
-	var fog: Dictionary = state.get("fog",{})
-	var dims := World.dimensions(state)
-	var ink := Color(0.06,0.07,0.10,0.55) if master else Color("#0c1015")
-	if not fog.is_empty():
-		for y in range(dims.y):
-			var start := -1
-			for x in range(dims.x+1):
-				if x < dims.x and fog.has(Vector2i(x,y)):
-					if start < 0:
-						start = x
-				elif start >= 0:
-					draw_rect(_screen_area(Vector2i(start,y),Vector2i(x-start,1)),ink)
-					start = -1
+func _draw_player_route(goal: Vector2i) -> void:
+	var hero: Dictionary = state["entities"].get("hero_%d"%local_id,{})
+	if hero.is_empty() or _concealed(hero) or not World.valid_cell(goal,state):
+		return
+	var route := _route_to(goal)
+	var area := _screen_area(goal,World.footprint(hero))
+	if route.is_empty():
+		if goal!=hero["cell"]:
+			fog_marks.draw_rect(area,Color("#ba5e53"),false,1.4)
+		return
+	var point := _point(Vector2(hero["cell"]))
+	for cell in route:
+		var next := _point(Vector2(cell))
+		fog_marks.draw_line(point,next,Color(0.97,0.77,0.33,0.9),2.2,true)
+		fog_marks.draw_circle(next,3.0,Color("#f8dda0"))
+		point = next
+	fog_marks.draw_rect(area,Color("#f5d485"),false,2.0)
+
+func _draw_fog_marks() -> void:
+	if master:
+		var font := get_theme_default_font()
+		for slot in state.get("spawns",{}):
+			var cell: Vector2i = state["spawns"][slot]
+			var area := _screen_area(cell,Vector2i.ONE)
+			var point := area.get_center()
+			var r := maxf(7.0,minf(area.size.x*0.43,17.0))
+			fog_marks.draw_circle(point,r+2,Color("#1a2825"))
+			fog_marks.draw_arc(point,r,0,TAU,24,Color("#9ad6b6"),2,true)
+			var label := str(slot)
+			var label_size := font.get_string_size(label,HORIZONTAL_ALIGNMENT_LEFT,-1,13)
+			fog_marks.draw_string(font,point+Vector2(-label_size.x/2,5),label,HORIZONTAL_ALIGNMENT_LEFT,-1,13,Color("#d2f3dd"))
+		if spawn_slot>0 and World.valid_cell(hover_cell,state):
+			var box := _screen_area(hover_cell,Vector2i.ONE)
+			fog_marks.draw_rect(box,Color(0.5,0.8,0.65,0.25))
+			fog_marks.draw_rect(box,Color("#9ad6b6"),false,2)
+	if not master and (player_move_mode or not dragging.is_empty()) and World.valid_cell(hover_cell,state) and not camera_mode:
+		_draw_player_route(hover_cell-drag_offset if not dragging.is_empty() else hover_cell)
 	if master and fog_mode != 0 and World.valid_cell(hover_cell,state):
 		var a := fog_start if World.valid_cell(fog_start,state) else hover_cell
 		var b := hover_cell
@@ -567,18 +705,18 @@ func _draw_fog() -> void:
 		var hi := Vector2i(maxi(a.x,b.x),maxi(a.y,b.y))
 		var area := _screen_area(lo,hi-lo+Vector2i.ONE)
 		var color := Color("#af9cd5") if fog_mode == 1 else Color("#a5ce8b")
-		draw_rect(area,Color(color.r,color.g,color.b,0.25))
-		draw_rect(area,color,false,2.0)
+		fog_marks.draw_rect(area,Color(color.r,color.g,color.b,0.25))
+		fog_marks.draw_rect(area,color,false,2.0)
 
 func _hit(point: Vector2) -> String:
 	# Prefer the closest anchor so tall trees do not swallow nearby creatures.
 	var cell := _cell_at(point)
-	if not master and World.fogged(state,cell):
+	if not master and cloud_cells.has(cell):
 		return ""
 	for id in state["entities"]:
 		if hero_only and not state["entities"][id]["player"]:
 			continue
-		if not master and World.fogged(state,state["entities"][id]["cell"]):
+		if _concealed(state["entities"][id]):
 			continue
 		if World.occupied_rect(state["entities"][id]).has_point(cell):
 			return id
@@ -588,7 +726,7 @@ func _hit(point: Vector2) -> String:
 		if state["entities"].has(id):
 			if hero_only and not state["entities"][id]["player"]:
 				continue
-			if not master and World.fogged(state,state["entities"][id]["cell"]):
+			if _concealed(state["entities"][id]):
 				continue
 		if state["entities"].has(id) and rects[id].has_point(point):
 			var feet := _entity_feet(state["entities"][id],Vector2(displayed.get(id,Vector2(state["entities"][id]["cell"]))))
@@ -600,7 +738,7 @@ func _hit(point: Vector2) -> String:
 
 func _may_move(id: String) -> bool:
 	var e: Dictionary = state["entities"].get(id,{})
-	return not e.is_empty() and (master or (e["player"] and int(e["owner"]) == local_id))
+	return not e.is_empty() and (master or (e["player"] and int(e["owner"]) == local_id and int(e["hp"])>0 and not _concealed(e)))
 
 func _gui_input(event: InputEvent) -> void:
 	if event is InputEventKey:
@@ -650,6 +788,11 @@ func _gui_input(event: InputEvent) -> void:
 		accept_event()
 		return
 	var cell := _cell_at(event.position)
+	if master and spawn_slot>0:
+		if event.pressed and World.valid_cell(cell,state):
+			spawn_requested.emit(spawn_slot,cell)
+		accept_event()
+		return
 	if master and fog_mode != 0:
 		if event.pressed:
 			grab_focus()
@@ -670,6 +813,12 @@ func _gui_input(event: InputEvent) -> void:
 				place_requested.emit(placement,cell)
 		else:
 			var hit := _hit(event.position)
+			if hit.is_empty() and not master and player_move_mode:
+				var own := "hero_%d"%local_id
+				if not _route_to(cell).is_empty():
+					move_requested.emit(own,cell)
+				accept_event()
+				return
 			if hit.is_empty():
 				# A blank click only clears selection; it must never move a figure.
 				chosen = ""
@@ -689,7 +838,7 @@ func _gui_input(event: InputEvent) -> void:
 		if was_drag:
 			if _may_move(dragging) and Rect2(Vector2.ZERO,size).has_point(event.position):
 				var target := cell-drag_offset
-				if World.valid_cell(target,state) and target != state["entities"][dragging]["cell"]:
+				if World.valid_cell(target,state) and target != state["entities"][dragging]["cell"] and (master or not _route_to(target).is_empty()):
 					move_requested.emit(dragging,target)
 		elif pressed_was_selected and chosen == pressed_entity:
 			# Toggle on release, so dragging an already selected figure still works.
