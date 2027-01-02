@@ -1,7 +1,9 @@
 extends Control
+const NetBadge = preload("res://ui/components/network_badge.gd")
 const FighterCard = preload("res://ui/combat/fighter_status_card.gd")
 const Hand = preload("res://ui/combat/action_hand.gd")
 const Arena = preload("res://ui/combat/battle_arena.gd")
+const Magic = preload("res://core/characters/spellcasting.gd")
 const Combat = preload("res://core/session/combat_model.gd")
 const World = preload("res://core/session/world_model.gd")
 const GOLD := Color("#e5c181")
@@ -343,11 +345,14 @@ func _build_card_hand(turn: String) -> void:
 	var f: Dictionary=snapshot["combat"]["fighters"][turn]
 	var selected: Dictionary=snapshot["combat"]["fighters"].get(target,{})
 	for card in Combat.cards(snapshot["entities"][turn]):
-		var automatic: bool=card["kind"] in ["guard","self_heal"]
+		var automatic: bool=card["kind"] in ["guard","self_heal","temp_hp"]
 		var right_side: bool=not selected.is_empty() and (selected["side"]==f["side"] if card["kind"]=="heal" else selected["side"]!=f["side"])
 		var used: bool=f[card["slot"]] or (card["once"] and f["spent"].has(card["id"]))
 		var allowed: bool=not _busy() and not used and (automatic or (right_side and selected.get("status")=="active"))
 		var reason := "ЛКМ · применить" if allowed else ("Действие выполняется" if _busy() else ("Использовано" if used else "Выберите цель"))
+		if card.has("potion_key") and (int(snapshot["entities"][turn]["hp"])>=int(snapshot["entities"][turn]["max_hp"]) or f.get("effects",{}).has("chill")):
+			allowed=false
+			reason="Лечение недоступно или здоровье полное."
 		var details: Dictionary=card.duplicate(true)
 		details["mana_cost"]=Combat.magic_cost(card)
 		hand.add_card(details,allowed,reason,turn if automatic else target)
@@ -362,16 +367,24 @@ func _status_card(parent: Control,id: String,turn: String) -> void:
 	p.hp=_display_hp(id,e)
 	p.max_hp=int(e["max_hp"])
 	p.mana=Combat.mana(e,f)
+	p.wizard=Magic.is_wizard(e)
+	p.effects=f.get("effects",{}).keys()
+	if f.get("guard",false): p.effects.append("guard")
+	p.temp_hp=int(e.get("temp_hp",0))
 	p.ac=int(e["ac"])+(2 if f.get("guard",false) else 0)
 	p.initiative=int(f["initiative"])
 	p.is_current=id==turn
 	p.is_target=id==target
 	p.active=_display_active(id,f)
 	p.team_color=GREEN if f["side"]=="party" else RED
-	p.state_text="СЕЙЧАС ХОДИТ" if p.is_current else ("ЦЕЛЬ" if p.is_target else ("В бою" if p.active else _status(f)))
+	p.state_text="Нет связи" if e.get("offline",false) else ("СЕЙЧАС ХОДИТ" if p.is_current else ("ЦЕЛЬ" if p.is_target else ("В бою" if p.active else _status(f))))
 	p.portrait=table.board.image_for(str(e["asset"]))
 	p.size_flags_horizontal=Control.SIZE_EXPAND_FILL
-	p.tooltip_text=str(e["name"])+"\nХП: %d/%d · КД: %d\nМана: %s\nИнициатива: %d" % [p.hp,p.max_hp,p.ac,"%d/%d" % [p.mana.x,p.mana.y] if p.mana.y>0 else "нет",p.initiative]
+	p.tooltip_text=str(e["name"])+"\nХП: %d/%d · КД: %d\n%s: %s\nИнициатива: %d" % [p.hp,p.max_hp,p.ac,"Ячейки" if p.wizard else "Мана","%d/%d" % [p.mana.x,p.mana.y] if p.mana.y>0 else "нет",p.initiative]
+	if p.wizard: p.tooltip_text+="\nЯчейки: "+Magic.slot_text(e)
+	for effect in p.effects:
+		if Magic.CONDITIONS.has(effect): p.tooltip_text+="\n"+Magic.CONDITIONS[effect]["name"]+": "+Magic.CONDITIONS[effect]["description"]
+	if p.temp_hp>0: p.tooltip_text+="\nВременные ХП: %d"%p.temp_hp
 	parent.add_child(p)
 	p.chosen.connect(_choose)
 	status_cards[id]=p
@@ -424,6 +437,7 @@ func _initiative(parent: Control,turn: String) -> void:
 		var number:=initiative_ids.size()
 		var current:=id==turn
 		var text: String=("%02d  " % number)+str(snapshot["entities"][id]["name"]).left(18)+" · "+str(f["initiative"])
+		if snapshot["entities"][id].get("offline",false): text+=" · нет связи"
 		var chip:=_button(line,text,_choose.bind(id))
 		chip.icon=table.board.image_for(str(snapshot["entities"][id]["asset"]))
 		chip.add_theme_constant_override("icon_max_width",32)
@@ -462,14 +476,20 @@ func _rebuild() -> void:
 	var turn := Combat.current(snapshot)
 	if turn.is_empty() and _before_impact(): turn=str(_visual_event().get("actor",""))
 	var title := _row(_panel(root,Color(0.10,0.09,0.06,0.94)))
+	table._settings_title(title)
 	_label(title,"БОЙ · Раунд %d" % c["round"],18)
 	var current_label := _label(title,"Бой завершён" if outro_active and not _before_impact() else "Ход: "+str(snapshot["entities"].get(turn,{}).get("name","—")),17)
 	current_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	current_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	current_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	if not table.offline:
+		var ping:=NetBadge.new()
+		title.add_child(ping)
+		ping.setup(0,true)
 	if actor == 1 and not outro_active:
 		_button(title,"Скрыть управление" if master_open else "Управление мастера",_toggle_master,_busy())
 	else:
+		if actor!=1 and not outro_active: _button(title,"Рюкзак",table._open_battle_inventory,_busy())
 		_label(title,"СРАЖЕНИЕ",13,MUTED)
 	_initiative(root,turn)
 	status_cards.clear()
@@ -553,3 +573,18 @@ func _on_visual_finished(source: Control) -> void:
 		_finish_outro(outro_id)
 	elif Combat.active(snapshot):
 		_rebuild()
+
+
+func reset_after_reconnect(world: Dictionary) -> void:
+	if is_instance_valid(arena):
+		arena.queue_free()
+		arena=null
+	var c: Dictionary=world.get("combat",{})
+	battle_id=str(c.get("id",""))
+	animation_revision=int(c.get("last_action",{}).get("rev",-1))
+	previous_revision=-1
+	previous_hp.clear()
+	target=""
+	outro_active=false
+	outro_id=""
+	master_open=false

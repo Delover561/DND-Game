@@ -4,6 +4,8 @@ signal back_requested
 
 const SkillPanel = preload("res://ui/character_sheet/skills_panel.gd")
 const Store = preload("res://core/saves/character_store.gd")
+const InventoryPanel = preload("res://ui/components/inventory_panel.gd")
+const Items = preload("res://core/characters/inventory_actions.gd")
 const Inventory = preload("res://core/characters/character_inventory.gd")
 const Progress = preload("res://core/characters/character_progress.gd")
 const GOLD := Color("#e5c181")
@@ -19,6 +21,8 @@ var embedded := false
 var character_id := ""
 var character: Dictionary = {}
 var inventory: Dictionary = {}
+var inventory_dialog: AcceptDialog
+var local_inventory_panel: VBoxContainer
 var progress: Dictionary = {}
 var collection: OptionButton
 var content: HBoxContainer
@@ -257,6 +261,7 @@ func _build() -> void:
 	_label(bag,"Рюкзак",17)
 	bag_text = _label(bag,"",15,MUTED)
 	bag_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_button(bag,"Открыть рюкзак",_open_inventory)
 	var story_scroll := ScrollContainer.new()
 	story_scroll.name = "Предыстория"
 	story_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
@@ -309,7 +314,7 @@ func open_character(id: String) -> bool:
 	amount_xp.value = 75
 	empty_message.hide()
 	content.show()
-	skill_panel.setup(id,loaded["attributes"],loaded.get("skills",{}),Progress.level_for(int(progress["xp"])))
+	skill_panel.setup(id,Progress.attributes(loaded["attributes"],progress),loaded.get("skills",{}),Progress.actual(progress))
 	_refresh_character()
 	status.text = "Изменения здоровья и опыта сохраняются автоматически."
 	return true
@@ -317,6 +322,8 @@ func open_character(id: String) -> bool:
 func _refresh_character() -> void:
 	hero_name.text = str(character["name"])
 	hero_class.text = "%s  •  %s" % [RACE_NAMES.get(character["race"],""),CLASS_NAMES.get(character["class"],"")]
+	var path_name:=str(progress["advance"].get("subclass",""))
+	if not path_name.is_empty(): hero_class.text+=" • "+path_name
 	portrait.texture = null
 	if bool(character.get("custom_portrait",false)):
 		var data: PackedByteArray = character.get("portrait_png",PackedByteArray())
@@ -328,7 +335,7 @@ func _refresh_character() -> void:
 		if not path.is_empty() and ResourceLoader.exists(path):
 			portrait.texture = load(path) as Texture2D
 	portrait_placeholder.visible = portrait.texture == null
-	var attrs: Dictionary = character["attributes"]
+	var attrs: Dictionary = Progress.attributes(character["attributes"],progress)
 	for i in range(Store.KEYS.size()):
 		var score := int(attrs[Store.KEYS[i]])
 		attribute_labels[i].text = str(score)
@@ -351,14 +358,14 @@ func _refresh_character() -> void:
 	_refresh_progress()
 
 func _refresh_progress() -> void:
-	var max_hp := int(inventory["hp"])
+	var max_hp := int(inventory["hp"])+int(progress["advance"]["hp_bonus"])
 	var hp := int(progress["hp"])
 	hp_label.text = "%d / %d" % [hp,max_hp]
 	hp_bar.max_value = max_hp
 	hp_bar.value = hp
 	var xp := int(progress["xp"])
-	var level := Progress.level_for(xp)
-	level_label.text = "Уровень %d" % level
+	var level := Progress.actual(progress)
+	level_label.text = "Уровень %d" % level + (" • доступен %d"%Progress.level_for(xp) if Progress.level_for(xp)>level else "")
 	if skill_panel != null and skill_panel.level != level:
 		skill_panel.set_level(level)
 	if level >= Progress.MAX_LEVEL:
@@ -392,7 +399,7 @@ func _commit(next: Dictionary, message: String) -> void:
 	progress = next
 	_refresh_progress()
 	var after := Progress.level_for(int(progress["xp"]))
-	status.text = message + ("  •  Новый уровень %d!" % after if after > before else "")
+	status.text = message + ("  •  Доступен уровень %d!" % after if after > before else "")
 
 func _change_health(delta: int) -> void:
 	if not character_id.is_empty():
@@ -400,7 +407,7 @@ func _change_health(delta: int) -> void:
 
 func _restore_health() -> void:
 	if not character_id.is_empty():
-		_commit(Progress.changed_hp(progress,int(inventory["hp"]),int(inventory["hp"])),"Здоровье восстановлено")
+		_commit(Progress.changed_hp(progress,int(inventory["hp"]),int(inventory["hp"])+int(progress["advance"]["hp_bonus"])),"Здоровье восстановлено")
 
 func _gain_xp() -> void:
 	if not character_id.is_empty():
@@ -417,7 +424,7 @@ func _confirm_xp() -> void:
 		add_child(xp_dialog)
 		xp_dialog.confirmed.connect(_set_xp)
 	pending_xp = int(amount_xp.value)
-	xp_dialog.dialog_text = "Установить общий опыт: %d? Уровень будет пересчитан." % pending_xp
+	xp_dialog.dialog_text = "Установить общий опыт: %d? Уровень подтверждается в приключении; уже полученные уровни сохраняются." % pending_xp
 	xp_dialog.popup_centered()
 
 func _set_xp() -> void:
@@ -429,3 +436,39 @@ func _back() -> void:
 		back_requested.emit()
 	else:
 		get_tree().change_scene_to_file("res://ui/character_creator/character_creator.tscn")
+
+func _local_inventory_hero() -> Dictionary:
+	return {"name":character.get("name","Герой"),"inventory":inventory.duplicate(true),"loot":{},"hp":progress["hp"],"max_hp":int(inventory["hp"])+int(progress["advance"]["hp_bonus"]),"ac":inventory["ac"],"attributes":Progress.attributes(character["attributes"],progress)}
+
+func _open_inventory() -> void:
+	if character_id.is_empty() or inventory.is_empty(): return
+	if is_instance_valid(inventory_dialog):
+		inventory_dialog.hide()
+		inventory_dialog.queue_free()
+	inventory_dialog=AcceptDialog.new()
+	inventory_dialog.title="Рюкзак • "+str(character["name"])
+	inventory_dialog.ok_button_text="Закрыть"
+	inventory_dialog.theme=preload("res://ui/components/inventory_skin.gd").popup_theme(theme)
+	add_child(inventory_dialog)
+	inventory_dialog.confirmed.connect(inventory_dialog.queue_free)
+	inventory_dialog.canceled.connect(inventory_dialog.queue_free)
+	inventory_dialog.close_requested.connect(inventory_dialog.queue_free)
+	local_inventory_panel=InventoryPanel.new()
+	inventory_dialog.add_child(local_inventory_panel)
+	local_inventory_panel.setup(_local_inventory_hero(),portrait.texture,_local_inventory_action)
+	inventory_dialog.popup_centered(Vector2i(800,450))
+
+func _local_inventory_action(op: String,args: Dictionary) -> Dictionary:
+	var e:=_local_inventory_hero()
+	var result:=Items.action(e,op,args)
+	if not result.get("ok",false): return result
+	var next_inventory:=Items.persistent(e["inventory"])
+	var next_progress:=progress.duplicate(true)
+	next_progress["hp"]=int(e["hp"])
+	if Store.update_inventory(character_id,next_inventory,next_progress)!=OK:
+		return {"ok":false,"message":"Не удалось записать изменения."}
+	inventory=next_inventory
+	progress=next_progress
+	_refresh_character()
+	if is_instance_valid(local_inventory_panel): local_inventory_panel.refresh(_local_inventory_hero())
+	return result

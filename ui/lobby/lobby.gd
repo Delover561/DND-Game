@@ -1,5 +1,8 @@
 extends Control
 
+const NetBadge = preload("res://ui/components/network_badge.gd")
+const Protocol = preload("res://core/network/connection_protocol.gd")
+const Campaign = preload("res://core/saves/campaign_store.gd")
 const World = preload("res://core/session/world_model.gd")
 const Hero = preload("res://core/network/lobby_character.gd")
 const Store = preload("res://core/saves/character_store.gd")
@@ -33,6 +36,9 @@ var selection_timer: Timer
 
 var room_label: Label
 var address_label: Label
+var address_picker: OptionButton
+var copy_address_button: Button
+var invite_addresses: Array[String]=[]
 var master_label: Label
 var slots_label: Label
 var progress_label: Label
@@ -42,6 +48,9 @@ var rows_container: VBoxContainer
 var slots: Array[Dictionary] = []
 var start_button: Button
 var prepared_toggle: CheckBox
+var campaign_picker: OptionButton
+var campaign_hint: Label
+var campaign_entries: Array[Dictionary]=[]
 var ready_button: Button
 var waiting_for_ready: bool = false
 var requested_ready: bool = false
@@ -94,9 +103,7 @@ func build_interface() -> void:
 	room_label = add_label(content, "", 18, MUTED)
 	room_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	room_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	address_label = add_label(content, "", 13, MUTED)
-	address_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	address_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_build_address_row(content)
 	add_divider(content)
 
 	crown_icon = make_icon("crown", 58)
@@ -111,6 +118,8 @@ func build_interface() -> void:
 		prepared_toggle.button_pressed = true
 		prepared_toggle.add_theme_color_override("font_color",GOLD)
 		content.add_child(prepared_toggle)
+	if NetworkManager.is_host:
+		_build_campaign_picker(content)
 	if not NetworkManager.is_host:
 		build_character_actions(content)
 	build_actions(content)
@@ -195,12 +204,16 @@ func create_slot() -> Dictionary:
 	view.hide()
 	nickname.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	nickname.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	var ping:=NetBadge.new()
+	ping.custom_minimum_size.x=96
+	ping.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER
+	row.add_child(ping)
 	var seal := ReadinessSeal.new()
 	row.add_child(seal)
 	var state := add_label(row, "", 15, MUTED)
 	state.custom_minimum_size.x = 130
 	state.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	var entry := {"card": card, "icon": icon, "nickname": nickname, "description": description, "view": view, "seal": seal, "state": state, "peer_id": 0, "portrait_bytes": PackedByteArray(), "portrait_texture": null}
+	var entry := {"card": card, "icon": icon, "nickname": nickname, "description": description, "view": view, "seal": seal, "state": state,"ping":ping, "peer_id": 0, "portrait_bytes": PackedByteArray(), "portrait_texture": null}
 	view.pressed.connect(func(): _show_hero_details(int(entry["peer_id"])))
 	return entry
 
@@ -237,12 +250,9 @@ func update_players() -> void:
 	room_label.text = NetworkManager.room_name if not NetworkManager.room_name.is_empty() else "Комната приключений"
 	master_label.text = NetworkManager.master_name if not NetworkManager.master_name.is_empty() else "Мастер игры"
 
-	var address := NetworkManager.server_address
-	if NetworkManager.is_host:
-		var addresses := NetworkManager.get_local_addresses()
-		address = ", ".join(addresses) if not addresses.is_empty() else "127.0.0.1"
-	address_label.text = "IP: %s    •    Порт: %d" % [address, NetworkManager.server_port]
-	address_label.tooltip_text = address_label.text
+	if not NetworkManager.is_host:
+		address_label.text="Мастер: %s · %s"%[Protocol.invite(NetworkManager.server_address,NetworkManager.server_port),Protocol.BUILD]
+		address_label.tooltip_text=address_label.text
 
 	var adventurers: Array[int] = []
 	for peer_id in NetworkManager.players:
@@ -307,6 +317,8 @@ func update_slot(slot: Dictionary, peer_id: int) -> void:
 		seal.set_state(false, false, InterfaceManager.get_accent(), InterfaceManager.glow_intensity)
 	slot["peer_id"] = peer_id
 	if occupied:
+		slot["ping"].setup(peer_id)
+		slot["ping"].show()
 		nickname.text = str(player.get("name", "Авантюрист"))
 		if peer_id == NetworkManager.get_local_player_id():
 			nickname.text += " (Вы)"
@@ -324,6 +336,7 @@ func update_slot(slot: Dictionary, peer_id: int) -> void:
 		state.text = "Создаёт героя" if editing else ("Готов" if is_ready else "Не готов")
 		state.add_theme_color_override("font_color", GOLD if is_ready else MUTED)
 	else:
+		slot["ping"].hide()
 		description.hide()
 		view.hide()
 		slot["portrait_bytes"] = PackedByteArray()
@@ -369,8 +382,11 @@ func _on_ready_timeout() -> void:
 func _on_start_pressed() -> void:
 	if not NetworkManager.is_host or not NetworkManager.can_start_adventure():
 		return
-	if NetworkManager.start_session(is_instance_valid(prepared_toggle) and prepared_toggle.button_pressed) != OK:
-		status_label.text = "Не удалось начать приключение. Проверьте подготовленную карту."
+	var saved_id := ""
+	if is_instance_valid(campaign_picker) and campaign_picker.selected>0:
+		saved_id=campaign_entries[campaign_picker.selected-1]["id"]
+	if NetworkManager.start_session(is_instance_valid(prepared_toggle) and prepared_toggle.button_pressed,saved_id) != OK:
+		status_label.text = NetworkManager.campaign_error if not NetworkManager.campaign_error.is_empty() else "Не удалось начать приключение."
 
 
 func _on_session_started() -> void:
@@ -679,3 +695,77 @@ func _show_hero_details(peer_id: int) -> void:
 	hero_detail_text.text = "
 ".join(lines)
 	hero_detail.popup_centered()
+
+
+func _build_campaign_picker(content: Control) -> void:
+	campaign_entries=Campaign.list_saves()
+	var row:=HBoxContainer.new()
+	content.add_child(row)
+	add_label(row,"Кампания",14,GOLD)
+	campaign_picker=OptionButton.new()
+	campaign_picker.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	campaign_picker.add_theme_color_override("font_color",GOLD)
+	campaign_picker.add_theme_stylebox_override("normal",make_style(PANEL,BORDER,1,7,5))
+	campaign_picker.add_item("Новое приключение")
+	for r in campaign_entries:
+		campaign_picker.add_item(r["name"]+(" · "+str(r.get("clock","")) if r["valid"] else ""))
+		if not r["valid"]: campaign_picker.set_item_disabled(campaign_picker.item_count-1,true)
+	row.add_child(campaign_picker)
+	campaign_hint=add_label(content,"",13,MUTED)
+	campaign_hint.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+	campaign_hint.hide()
+	campaign_picker.item_selected.connect(_campaign_selected)
+
+func _campaign_selected(index: int) -> void:
+	if is_instance_valid(prepared_toggle): prepared_toggle.disabled=index>0
+	campaign_hint.visible=index>0
+	if index>0:
+		var r:=campaign_entries[index-1]
+		campaign_hint.text="Для продолжения выберите тот же отряд: "+", ".join(r.get("names",[]))
+
+
+func _build_address_row(content: Control) -> void:
+	var row:=HBoxContainer.new()
+	row.add_theme_constant_override("separation",8)
+	content.add_child(row)
+	if NetworkManager.is_host:
+		address_label=add_label(row,"Адрес LAN/VPN",13,MUTED)
+		address_picker=OptionButton.new()
+		address_picker.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		address_picker.add_theme_color_override("font_color",GOLD)
+		address_picker.add_theme_stylebox_override("normal",make_style(PANEL,BORDER,1,7,5))
+		invite_addresses=NetworkManager.get_local_addresses()
+		if invite_addresses.is_empty(): invite_addresses.append("127.0.0.1")
+		for ip in invite_addresses: address_picker.add_item(Protocol.invite(ip,NetworkManager.server_port))
+		row.add_child(address_picker)
+	else:
+		address_label=add_label(row,"",13,MUTED)
+		address_label.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		address_label.text_overrun_behavior=TextServer.OVERRUN_TRIM_ELLIPSIS
+	copy_address_button=make_button(row,"IP:порт")
+	copy_address_button.custom_minimum_size.y=30
+	copy_address_button.size_flags_horizontal=Control.SIZE_SHRINK_END
+	copy_address_button.add_theme_font_size_override("font_size",13)
+	copy_address_button.tooltip_text="Копирует IP:порт. В Интернете используйте адрес общей VPN-сети или настроенный внешний адрес."
+	copy_address_button.pressed.connect(_copy_address.bind(true,copy_address_button))
+	var ip_only:=make_button(row,"Только IP")
+	ip_only.custom_minimum_size.y=30
+	ip_only.size_flags_horizontal=Control.SIZE_SHRINK_END
+	ip_only.add_theme_font_size_override("font_size",13)
+	ip_only.tooltip_text="Для формы с отдельными полями IP и порт. Порт виден рядом с адресом."
+	ip_only.pressed.connect(_copy_address.bind(false,ip_only))
+	if NetworkManager.is_host:
+		var version:=add_label(content,"Сборка: "+Protocol.BUILD,12,MUTED)
+		version.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER
+
+func _copy_address(with_port: bool,button: Button) -> void:
+	var ip:=NetworkManager.server_address
+	if NetworkManager.is_host:
+		if not is_instance_valid(address_picker) or address_picker.selected<0: return
+		ip=invite_addresses[address_picker.selected]
+	if ip.is_empty(): return
+	DisplayServer.clipboard_set(Protocol.invite(ip,NetworkManager.server_port) if with_port else ip)
+	button.text="Скопировано"
+	get_tree().create_timer(1.7).timeout.connect(func():
+		if is_instance_valid(button): button.text="IP:порт" if with_port else "Только IP"
+	)

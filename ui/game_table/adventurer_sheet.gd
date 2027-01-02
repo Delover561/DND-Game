@@ -1,5 +1,10 @@
 extends AcceptDialog
 ## Character sheet / backpack view. Local equipment and session loot remain separate data sources.
+const InventoryPanel = preload("res://ui/components/inventory_panel.gd")
+const Progress = preload("res://core/characters/character_progress.gd")
+const Notes = preload("res://core/saves/character_notes.gd")
+const Skills = preload("res://core/characters/character_skills.gd")
+const Magic = preload("res://core/characters/spellcasting.gd")
 const GoldUI = preload("res://ui/components/inventory_skin.gd")
 const Slot = preload("res://ui/components/inventory_slot.gd")
 const Inventory = preload("res://core/characters/character_inventory.gd")
@@ -13,6 +18,7 @@ var table: Control
 var profile: Dictionary
 var saved: Dictionary
 var inventory: Dictionary
+var inventory_panel: VBoxContainer
 var preview := false
 var health_label: Label
 var health_bar: ProgressBar
@@ -29,6 +35,25 @@ var selected := ""
 var loot_key := ""
 var current_hero: Dictionary = {}
 var tabs: TabContainer
+var magic_root: VBoxContainer
+var magic_grid: GridContainer
+var magic_info: Label
+var magic_status: Label
+var magic_choices: Dictionary = {}
+var magic_signature := ""
+var magic_grids: Dictionary={}
+var magic_count_labels: Dictionary={}
+var stat_values: Dictionary={}
+var note_entries: Array=[]
+var note_key := ""
+var note_index := -1
+var note_list: ItemList
+var note_title: LineEdit
+var note_body: TextEdit
+var note_status: Label
+var note_loading := false
+var note_delete: Button
+
 
 func setup(owner: Control,hero: Dictionary,character: Dictionary,local_save: Dictionary,portrait: Texture2D,inventory_first: bool) -> void:
 	table = owner
@@ -52,7 +77,8 @@ func setup(owner: Control,hero: Dictionary,character: Dictionary,local_save: Dic
 	var image := _texture(image_frame,portrait,Vector2(84,84))
 	var info := GoldUI.column(top,4)
 	GoldUI.label(info,str(hero.get("name","Авантюрист")),25)
-	GoldUI.label(info,"%s • %s • Уровень %d"%[Hero.RACES.get(profile.get("race",""),"Авантюрист"),Hero.CLASSES.get(hero.get("class","warrior"),"Герой"),hero.get("level",1)],14,GoldUI.MUTED)
+	var level_label:=GoldUI.label(info,"%s • %s • Уровень %d"%[Hero.RACES.get(profile.get("race",""),"Авантюрист"),Hero.CLASSES.get(hero.get("class","warrior"),"Герой"),hero.get("level",1)],14,GoldUI.MUTED)
+	level_label.name="HeroLevel"
 	health_label = GoldUI.label(info,"",15,GoldUI.GOLD)
 	health_bar = ProgressBar.new()
 	health_bar.show_percentage = false
@@ -72,11 +98,13 @@ func setup(owner: Control,hero: Dictionary,character: Dictionary,local_save: Dic
 	_build_stats()
 	_build_bag(hero)
 	_build_story()
+	if Magic.is_wizard(hero): _build_magic()
+	_build_notes()
 	tabs.current_tab = 1 if inventory_first else 0
 	refresh(hero)
 
 func present() -> void:
-	GoldUI.present(self,Vector2i(880,660))
+	GoldUI.present(self,Vector2i(950,665))
 
 func _texture(parent: Node,tex: Texture2D,extent: Vector2) -> TextureRect:
 	var rect := TextureRect.new()
@@ -87,115 +115,91 @@ func _texture(parent: Node,tex: Texture2D,extent: Vector2) -> TextureRect:
 	parent.add_child(rect)
 	return rect
 
+func _stat_scroll(tab_name: String) -> VBoxContainer:
+	var scroll:=ScrollContainer.new()
+	scroll.name=tab_name
+	scroll.horizontal_scroll_mode=ScrollContainer.SCROLL_MODE_DISABLED
+	tabs.add_child(scroll)
+	var col:=GoldUI.column(scroll,7)
+	col.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	return col
+
+func _center_label(parent: Node,value: String,sz: int,color: Color=GoldUI.GOLD) -> Label:
+	var l:=GoldUI.label(parent,value,sz,color)
+	l.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER
+	return l
+
+func _metric(parent: Node,key: String,caption: String,value: String) -> void:
+	var p:=GoldUI.panel(parent,Color("#241f17"),GoldUI.EDGE,5)
+	p.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	var col:=GoldUI.column(p,1)
+	_center_label(col,caption,12,GoldUI.MUTED)
+	stat_values[key]=_center_label(col,value,24)
+
 func _build_stats() -> void:
-	var col := VBoxContainer.new()
-	col.name = "Характеристики"
-	col.add_theme_constant_override("separation",10)
-	tabs.add_child(col)
-	var grid := GridContainer.new()
-	grid.columns = 3
-	grid.add_theme_constant_override("h_separation",8)
-	grid.add_theme_constant_override("v_separation",8)
-	col.add_child(grid)
-	var stats: Dictionary = profile.get("attributes",{})
+	var root:=_stat_scroll("Характеристики")
+	var line:=GoldUI.row(root,8)
+	var attrs:=GoldUI.column(line,3)
+	attrs.size_flags_horizontal=Control.SIZE_FILL
+	attrs.custom_minimum_size.x=125
+	var stats: Dictionary=current_hero.get("attributes",profile.get("attributes",{}))
 	for i in range(Store.KEYS.size()):
-		var card := GoldUI.panel(grid,Color("#272117"),GoldUI.EDGE,10)
-		card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		card.custom_minimum_size = Vector2(0,100)
-		var values := GoldUI.column(card,4)
-		var top := GoldUI.row(values)
-		GoldUI.label(top,SHORT_STATS[i],13,GoldUI.MUTED)
-		var name_label := GoldUI.label(top,Hero.TITLES[i],15)
-		name_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		name_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-		var number := GoldUI.label(values,str(stats.get(Store.KEYS[i],10)),30)
-		number.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		var mod := floori((float(stats.get(Store.KEYS[i],10))-10.0)/2.0)
-		var modifier := GoldUI.label(values,"Модификатор %+d"%mod,14,GoldUI.MUTED)
-		modifier.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var prof := GoldUI.panel(col)
-	var line := GoldUI.row(prof,15)
-	GoldUI.label(line,"Уровень %d"%int(current_hero.get("level",1)),17)
-	GoldUI.label(line,"Скорость %d фт."%int(profile.get("speed",30)),16)
-	var note := GoldUI.label(col,"Боевые значения обновляются мастером в текущей сессии.",13,GoldUI.MUTED)
-	note.custom_minimum_size.x = 730
-	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		var key: String=Store.KEYS[i]
+		var score:=int(stats.get(key,10))
+		var modifier:=floori((score-10)/2.0)
+		var p:=GoldUI.panel(attrs,Color("#282218"),GoldUI.LIGHT,4)
+		var col:=GoldUI.column(p,0)
+		_center_label(col,Hero.TITLES[i],12,GoldUI.MUTED)
+		_center_label(col,"%+d"%modifier,24)
+		_center_label(col,str(score),13,Color("#e9d8b3"))
+	var middle:=GoldUI.column(line,5)
+	middle.custom_minimum_size.x=275
+	var skills_panel:=GoldUI.panel(middle,Color("#1c1b15"),GoldUI.EDGE,7)
+	var sk:=GoldUI.column(skills_panel,2)
+	GoldUI.label(sk,"НАВЫКИ",14)
+	var rank_data: Dictionary=saved.get("skills",{})
+	for id in Skills.SKILLS:
+		var r:=GoldUI.row(sk,6)
+		var rank:=int(rank_data.get(id,0))
+		GoldUI.label(r,"◆" if rank>0 else "◇",13,GoldUI.GOLD if rank>0 else GoldUI.MUTED)
+		var label:=GoldUI.label(r,Skills.title(id),13,Color("#e7d9bb"))
+		label.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		GoldUI.label(r,"%+d"%Skills.bonus(id,stats,rank_data,int(current_hero.get("level",1))),13)
+	var right:=GoldUI.column(line,6)
+	right.custom_minimum_size.x=300
+	var defenses:=GoldUI.row(right,5)
+	_metric(defenses,"ac","КД",str(current_hero.get("ac",10)))
+	_metric(defenses,"initiative","ИНИЦИАТИВА","%+d"%int(current_hero.get("dex_mod",floori((float(stats.get("dexterity",10))-10)/2))))
+	_metric(defenses,"speed","СКОРОСТЬ","%d фт."%int(profile.get("speed",30)))
+	var health:=GoldUI.panel(right,Color("#281e19"),GoldUI.LIGHT,8)
+	var hc:=GoldUI.column(health,4)
+	_center_label(hc,"ЗДОРОВЬЕ",13,GoldUI.MUTED)
+	stat_values["hp"]=_center_label(hc,"",32,Color("#e8b6a0"))
+	stat_values["tmp"]=_center_label(hc,"",13,Color("#b7d6e5"))
+	var proficiency:=GoldUI.row(right,5)
+	_metric(proficiency,"prof","МАСТЕРСТВО","%+d"%Skills.proficiency(int(current_hero.get("level",1))))
+	_metric(proficiency,"passive","ПАСС. ВОСПРИЯТИЕ",str(10+Skills.bonus("perception",stats,rank_data,int(current_hero.get("level",1)))))
+	var saves:=GoldUI.column(GoldUI.panel(right,Color("#1c1b15"),GoldUI.EDGE,7),3)
+	GoldUI.label(saves,"СПАСБРОСКИ",14)
+	var primary: Array={"warrior":["strength","constitution"],"mage":["intelligence","wisdom"],"rogue":["dexterity","intelligence"],"cleric":["wisdom","charisma"],"ranger":["strength","dexterity"],"paladin":["wisdom","charisma"]}.get(current_hero.get("class",""),[])
+	for key in Store.KEYS:
+		var r:=GoldUI.row(saves,5)
+		var proficient:=primary.has(key)
+		var label:=GoldUI.label(r,("◆  " if proficient else "◇  ")+Skills.ATTRIBUTES[key],13,GoldUI.GOLD if proficient else GoldUI.MUTED)
+		label.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		var mod:=floori((float(stats.get(key,10))-10)/2.0)
+		GoldUI.label(r,"%+d"%(mod+(Skills.proficiency(int(current_hero.get("level",1))) if proficient else 0)),13)
+	if Magic.is_wizard(current_hero):
+		var magic_row:=GoldUI.row(right,5)
+		var mod:=int(current_hero.get("int_mod",0))+Skills.proficiency(int(current_hero.get("level",1)))
+		_metric(magic_row,"spell_hit","АТАКА МАГИЕЙ","%+d"%mod)
+		_metric(magic_row,"spell_dc","КС ЗАКЛИНАНИЙ",str(8+mod))
 
 func _build_bag(hero: Dictionary) -> void:
-	var col := VBoxContainer.new()
-	col.name = "Инвентарь"
-	tabs.add_child(col)
-	var sections := GoldUI.row(col,10)
-	var gear := GoldUI.panel(sections,Color("#1c1a14"),GoldUI.EDGE,9)
-	var gc := GoldUI.column(gear,7)
-	GoldUI.label(gc,"ЭКИПИРОВКА",14,GoldUI.GOLD)
-	var mannequin := GoldUI.row(gc,4)
-	var left := GoldUI.column(mannequin,6)
-	_equip_slot(left,"head")
-	_equip_slot(left,"main_hand")
-	_equip_slot(left,"feet")
-	var art := GoldUI.panel(mannequin,Color("#181811"),Color("#453b2a"),3)
-	art.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	var art_col := GoldUI.column(art,3)
-	var figure := _texture(art_col,table.board.image_for(str(hero.get("asset","warrior"))),Vector2(110,226))
-	figure.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	var right := GoldUI.column(mannequin,6)
-	_equip_slot(right,"amulet")
-	_equip_slot(right,"armor")
-	_equip_slot(right,"off_hand")
-	var gear_note := GoldUI.label(gc,"Экипировка из "+("предпросмотра" if preview else "сохранения героя"),12,GoldUI.MUTED)
-	gear_note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var bag := GoldUI.panel(sections,Color("#1b1913"),GoldUI.EDGE,9)
-	bag.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var bc := GoldUI.column(bag,7)
-	var bh := GoldUI.row(bc)
-	GoldUI.label(bh,"РЮКЗАК",14,GoldUI.GOLD)
-	count_label = GoldUI.label(bh,"",13,GoldUI.MUTED)
-	count_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	count_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(0,252)
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	bc.add_child(scroll)
-	backpack_grid = GridContainer.new()
-	backpack_grid.columns = 6
-	backpack_grid.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	backpack_grid.add_theme_constant_override("h_separation",5)
-	backpack_grid.add_theme_constant_override("v_separation",5)
-	scroll.add_child(backpack_grid)
-	gold_label = GoldUI.label(bc,"",15,GoldUI.GOLD)
-	gold_label.custom_minimum_size.x = 350
-	gold_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	var detail := GoldUI.panel(col,Color("#241f17"),GoldUI.EDGE,8)
-	var detail_col := GoldUI.column(detail,3)
-	detail_title = GoldUI.label(detail_col,"Выберите ячейку",17)
-	detail_title.custom_minimum_size.x = 730
-	detail_title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	detail_info = GoldUI.label(detail_col,"Нажмите на предмет, чтобы посмотреть его количество и тип.",13,GoldUI.MUTED)
-	detail_info.custom_minimum_size.x = 730
-	detail_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	detail_origin = GoldUI.label(detail_col,"Добыча сохраняется в текущей сессии.",12,GoldUI.MUTED)
-	detail_origin.custom_minimum_size.x = 730
-	detail_origin.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-
-func _equip_slot(parent: Node,key: String) -> void:
-	var col := GoldUI.column(parent,2)
-	var title_label := GoldUI.label(col,SLOT_LABELS[key],11,GoldUI.MUTED)
-	title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var id := str(inventory["equipped"].get(key,""))
-	var data: Dictionary = {}
-	if inventory["items"].has(id):
-		var raw: Dictionary = inventory["items"][id]
-		data = {"name":raw["name"],"qty":1,"kind":GoldUI.kind_for(raw["name"],key),"slot":key,"source":"Экипировано"}
-	var slot := Slot.new()
-	col.add_child(slot)
-	slot.setup(data,SLOT_ICONS[key],58)
-	equipment_slots[key] = slot
-	if not data.is_empty():
-		slot.pressed.connect(_select.bind("equip:"+key,data))
-	else:
-		slot.tooltip_text = SLOT_LABELS[key]+": свободно"
+	var col:=_stat_scroll("Инвентарь")
+	inventory_panel=InventoryPanel.new()
+	col.add_child(inventory_panel)
+	inventory_panel.setup(hero,table.board.image_for(str(hero.get("asset","warrior"))),table.inventory_action,not preview)
 
 func _build_story() -> void:
 	var scroll := ScrollContainer.new()
@@ -214,66 +218,254 @@ func refresh(hero: Dictionary) -> void:
 		queue_free()
 		return
 	current_hero = hero
+	var level:=int(hero.get("level",1))
+	var xp:=int(hero.get("xp",0))
+	var level_label:=find_child("HeroLevel",true,false) as Label
+	if level_label!=null: level_label.text="%s • Уровень %d • %d XP"%[Hero.CLASSES.get(hero.get("class","warrior"),"Герой"),level,xp]+(" / %d"%Progress.threshold(level+1) if level<20 else " · MAX")+(" • "+str(hero["advance"]["subclass"]) if not str(hero.get("advance",{}).get("subclass","")).is_empty() else "")
+	if stat_values.has("prof"): stat_values["prof"].text="%+d"%Skills.proficiency(level)
+	if stat_values.has("spell_hit"):
+		var mod:=int(hero.get("int_mod",0))+Skills.proficiency(level)
+		stat_values["spell_hit"].text="%+d"%mod
+		stat_values["spell_dc"].text=str(8+mod)
+	_refresh_magic()
+	if stat_values.has("hp"):
+		stat_values["hp"].text="%d / %d"%[hero["hp"],hero["max_hp"]]
+		stat_values["tmp"].text="Временные ХП: %d"%int(hero.get("temp_hp",0))
+		stat_values["ac"].text=str(hero["ac"])
 	health_label.text = "HP %d/%d  •  КБ %d  •  Скорость %d фт."%[hero["hp"],hero["max_hp"],hero["ac"],profile.get("speed",30)]
 	health_bar.max_value = maxi(1,int(hero["max_hp"]))
 	health_bar.value = int(hero["hp"])
 	var ac := find_child("ArmorValue",true,false) as Label
 	if ac!=null: ac.text = str(hero["ac"])
-	var loot: Dictionary = hero.get("loot",{})
-	var key := str(loot)
-	if key==loot_key and backpack_grid.get_child_count()>0:
-		return
-	loot_key = key
-	bag_data.clear()
-	for id in inventory["items"]:
-		var item: Dictionary = inventory["items"][id]
-		var count := Inventory.available(inventory,id)
-		if count>0:
-			bag_data["local:"+str(id)] = {"name":item["name"],"qty":count,"kind":GoldUI.kind_for(item["name"],item["slot"]),"slot":item["slot"],"source":"Локальный инвентарь" if not preview else "Пример стартовых вещей"}
-	var session_gold := 0
-	for id in loot:
-		var item: Dictionary = loot[id].duplicate(true)
-		item["source"] = "Добыча текущей сессии"
-		bag_data["loot:"+str(id)] = item
-		if item["kind"]=="gold":
-			session_gold += int(item["qty"])
-	gold_label.text = "Золото: %d  +  %d за сессию"%[inventory["gold"],session_gold]
-	if saved.is_empty() and not preview:
-		gold_label.text = "Золото за сессию: %d  •  сохранение героя не найдено"%session_gold
-	count_label.text = "%d наборов"%bag_data.size()
-	GoldUI.clear(backpack_grid)
-	bag_slots.clear()
-	var ids := bag_data.keys()
-	var slots := maxi(24,ceili(float(ids.size())/6.0)*6)
-	for i in range(slots):
-		var slot := Slot.new()
-		backpack_grid.add_child(slot)
-		if i<ids.size():
-			var id := str(ids[i])
-			var item: Dictionary = bag_data[id]
-			slot.setup(item,"",58)
-			slot.pressed.connect(_select.bind(id,item))
-			bag_slots[id] = slot
-		else:
-			slot.setup({},"",58)
-	if selected.begins_with("equip:"):
-		return
-	if bag_data.has(selected):
-		_select(selected,bag_data[selected])
-	else:
-		selected = ""
-		detail_title.text = "Выберите ячейку"
-		detail_info.text = "Нажмите на предмет, чтобы посмотреть его количество и тип."
-		detail_origin.text = "Добыча хранится на сервере текущей сессии."
+	if is_instance_valid(inventory_panel):
+		var fighting: bool=table.state.get("combat",{}).get("active",false)
+		inventory_panel.refresh(hero,not fighting,not fighting)
+		# Legacy field aliases remain available for the test harness.
+		backpack_grid=inventory_panel.grid
+		bag_data=inventory_panel.bag_data
+		bag_slots=inventory_panel.bag_slots
+		equipment_slots=inventory_panel.gear_slots
+		gold_label=inventory_panel.gold_label
+		count_label=inventory_panel.count_label
 
-func _select(id: String,item: Dictionary) -> void:
-	selected = id
-	for key in bag_slots:
-		bag_slots[key].set_pressed_no_signal(key==id)
-	for key in equipment_slots:
-		equipment_slots[key].set_pressed_no_signal("equip:"+str(key)==id)
-	detail_title.text = str(item.get("name","Предмет"))
-	var type_name: String = str(Chest.KINDS.get(item.get("kind"),"Снаряжение"))
-	var slot_name: String = str(SLOT_LABELS.get(item.get("slot",""),"Рюкзак"))
-	detail_info.text = "%s  •  × %d  •  %s"%[type_name,int(item.get("qty",1)),slot_name]
-	detail_origin.text = str(item.get("source",""))
+func _build_magic() -> void:
+	magic_root=VBoxContainer.new()
+	magic_root.name="Гримуар"
+	tabs.add_child(magic_root)
+	magic_info=GoldUI.label(magic_root,"",15)
+	magic_status=GoldUI.label(magic_root,"",13,GoldUI.MUTED)
+	var groups:=TabContainer.new()
+	groups.size_flags_vertical=Control.SIZE_EXPAND_FILL
+	magic_root.add_child(groups)
+	for category in ["Заговоры","Заклинания"]:
+		var col:=VBoxContainer.new()
+		col.name=category
+		groups.add_child(col)
+		magic_count_labels[category]=GoldUI.label(col,"",15)
+		var scroll:=ScrollContainer.new()
+		scroll.horizontal_scroll_mode=ScrollContainer.SCROLL_MODE_DISABLED
+		scroll.size_flags_vertical=Control.SIZE_EXPAND_FILL
+		col.add_child(scroll)
+		var grid:=GridContainer.new()
+		grid.columns=2
+		grid.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		grid.add_theme_constant_override("h_separation",7)
+		grid.add_theme_constant_override("v_separation",6)
+		scroll.add_child(grid)
+		magic_grids[category]=grid
+	var save_button:=Button.new()
+	save_button.text="Закрепить выбор навсегда"
+	save_button.name="SaveMagic"
+	magic_root.add_child(save_button)
+	save_button.pressed.connect(_confirm_magic)
+	if not preview: NetworkManager.magic_choice_result.connect(_magic_result)
+	_refresh_magic()
+
+func _magic_result(_ok: bool,message: String) -> void:
+	if is_instance_valid(magic_status): magic_status.text=message
+
+func _refresh_magic() -> void:
+	if not is_instance_valid(magic_root): return
+	var m:=Magic.state(current_hero)
+	var locked: bool=m.get("sealed",false) or table.state.get("combat",{}).get("active",false)
+	var signature:=str(m)+str(locked)
+	if magic_signature==signature: return
+	magic_signature=signature
+	magic_info.text="ЯЧЕЙКИ  •  "+Magic.slot_text(current_hero)
+	magic_choices.clear()
+	for grid in magic_grids.values(): GoldUI.clear(grid)
+	for id in Magic.SPELLS:
+		var d: Dictionary=Magic.SPELLS[id]
+		var tier: int=d["level"]
+		if tier>0 and not Magic.book(current_hero).has(id): continue
+		var category: String="Заговоры" if tier==0 else "Заклинания"
+		var card:=GoldUI.panel(magic_grids[category],Color("#262117"),GoldUI.EDGE,6)
+		card.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		var col:=GoldUI.column(card,3)
+		var b:=CheckButton.new()
+		b.text=str(d["name"])
+		b.button_pressed=id in (m["cantrips"] if tier==0 else m["prepared"])
+		b.disabled=locked
+		col.add_child(b)
+		var spell:=Magic.card(current_hero,id,tier)
+		var details:=("✧  ЗАГОВОР · БЕЗ ЯЧЕЙКИ" if tier==0 else "◇  КРУГ %d · 1 ЯЧЕЙКА"%tier)
+		details+="  •  "+str(spell.get("formula","Эффект"))
+		GoldUI.label(col,details,12,Color("#a8c9db") if tier==0 else GoldUI.GOLD)
+		var method: String="D20 %+d против КД"%spell["hit"] if d["kind"] in ["attack","rays"] else ("Спасбросок · КС %d"%spell["dc"] if d["kind"] in ["save","blind"] else ("На себя" if d["kind"]=="temp_hp" else "Автоматическое попадание"))
+		GoldUI.label(col,"Основное действие  •  "+method,12,GoldUI.MUTED)
+		var desc:=GoldUI.label(col,d["description"],13,Color("#dfd0af"))
+		desc.custom_minimum_size=Vector2(350,44)
+		desc.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+		magic_choices[id]=b
+		b.toggled.connect(_magic_toggle.bind(id))
+	_magic_count()
+
+func _magic_toggle(value: bool,id: String) -> void:
+	var chosen:=_chosen_magic()
+	var is_cantrip: bool=Magic.SPELLS[id]["level"]==0
+	var limit:=Magic.cantrip_limit(current_hero) if is_cantrip else mini(Magic.PREPARED[Magic.level(current_hero)-1],Magic.book(current_hero).size())
+	if value and chosen[1 if is_cantrip else 0].size()>limit:
+		magic_choices[id].set_pressed_no_signal(false)
+	_magic_count()
+
+func _chosen_magic() -> Array:
+	var p: Array=[]
+	var c: Array=[]
+	for id in magic_choices:
+		if magic_choices[id].button_pressed:
+			if Magic.SPELLS[id]["level"]==0: c.append(id)
+			else: p.append(id)
+	return [p,c]
+
+func _magic_count() -> void:
+	var chosen:=_chosen_magic()
+	var p: Array=chosen[0]
+	var c: Array=chosen[1]
+	var cap:=mini(Magic.PREPARED[Magic.level(current_hero)-1],Magic.book(current_hero).size())
+	var ccap:=Magic.cantrip_limit(current_hero)
+	var m:=Magic.state(current_hero)
+	var locked: bool=m.get("sealed",false) or table.state.get("combat",{}).get("active",false)
+	magic_count_labels["Заговоры"].text="Изучено %d / %d  •  Не расходуют ячейки"%[c.size(),ccap]
+	magic_count_labels["Заклинания"].text="Выбрано %d / %d  •  Расходуют ячейки"%[p.size(),cap]
+	magic_status.text="Гримуар запечатан. Отдых восстановит только ячейки." if m.get("sealed",false) else "Выбери набор до боя. После подтверждения изменить его нельзя."
+	for id in magic_choices:
+		var b: CheckButton=magic_choices[id]
+		var full: bool=c.size()>=ccap if Magic.SPELLS[id]["level"]==0 else p.size()>=cap
+		b.disabled=locked or (full and not b.button_pressed)
+	(magic_root.get_node("SaveMagic") as Button).disabled=locked or p.size()!=cap or c.size()!=ccap
+
+func _confirm_magic() -> void:
+	var chosen:=_chosen_magic()
+	var dialog:=ConfirmationDialog.new()
+	dialog.title="Запечатать гримуар?"
+	dialog.dialog_text="Выбор заговоров и заклинаний станет постоянным. Даже длительный отдых его не изменит. Подтвердить?"
+	add_child(dialog)
+	dialog.confirmed.connect(func():
+		if table.prepare_spells(chosen[0],chosen[1]):
+			magic_status.text="Гримуар запечатан." if preview else "Выбор отправлен мастеру..."
+		else: magic_status.text="Не удалось закрепить выбор."
+		dialog.queue_free()
+	)
+	dialog.canceled.connect(dialog.queue_free)
+	dialog.popup_centered()
+
+func _build_notes() -> void:
+	var root:=VBoxContainer.new()
+	root.name="Заметки"
+	tabs.add_child(root)
+	var id:=str(profile.get("id",""))
+	note_key=id if Store.valid_id(id) else "preview:"+str(current_hero.get("name",""))+":"+str(current_hero.get("class",""))
+	note_entries=Notes.read(note_key)
+	var split:=GoldUI.row(root,8)
+	split.size_flags_vertical=Control.SIZE_EXPAND_FILL
+	var left:=GoldUI.column(GoldUI.panel(split,Color("#201d16"),GoldUI.EDGE,7),5)
+	left.custom_minimum_size.x=200
+	GoldUI.label(left,"ЗАПИСИ",15)
+	note_list=ItemList.new()
+	note_list.size_flags_vertical=Control.SIZE_EXPAND_FILL
+	left.add_child(note_list)
+	note_list.item_selected.connect(_open_note)
+	var add:=Button.new()
+	add.text="+ Новая запись"
+	left.add_child(add)
+	add.pressed.connect(_new_note)
+	note_delete=Button.new()
+	note_delete.text="Удалить запись"
+	left.add_child(note_delete)
+	note_delete.pressed.connect(_confirm_delete_note)
+	var right_panel:=GoldUI.panel(split,Color("#282218"),GoldUI.LIGHT,9)
+	right_panel.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+	var right:=GoldUI.column(right_panel,7)
+	GoldUI.label(right,"ЛИЧНЫЙ ЖУРНАЛ",15)
+	note_title=LineEdit.new()
+	note_title.max_length=96
+	note_title.placeholder_text="Заголовок записи"
+	note_title.add_theme_font_size_override("font_size",19)
+	right.add_child(note_title)
+	note_title.text_changed.connect(func(_value): _note_changed())
+	note_body=TextEdit.new()
+	note_body.placeholder_text="Записывай имена, подсказки, планы и события..."
+	note_body.wrap_mode=TextEdit.LINE_WRAPPING_BOUNDARY
+	note_body.size_flags_vertical=Control.SIZE_EXPAND_FILL
+	note_body.add_theme_stylebox_override("normal",GoldUI.box(Color("#1b1913"),GoldUI.EDGE,10))
+	note_body.add_theme_color_override("font_color",Color("#ebd9b8"))
+	right.add_child(note_body)
+	note_body.text_changed.connect(_note_changed)
+	note_status=GoldUI.label(right,"Заметки личные, хранятся на этом ПК.",12,GoldUI.MUTED)
+	_rebuild_notes()
+	_open_note(0 if not note_entries.is_empty() else -1)
+
+func _rebuild_notes() -> void:
+	note_list.clear()
+	for entry in note_entries:
+		note_list.add_item(str(entry["title"]) if not str(entry["title"]).strip_edges().is_empty() else "Без названия")
+
+func _open_note(index: int) -> void:
+	note_loading=true
+	note_index=index
+	var valid:=index>=0 and index<note_entries.size()
+	note_title.editable=valid
+	note_body.editable=valid
+	note_delete.disabled=not valid
+	note_title.text=str(note_entries[index]["title"]) if valid else ""
+	note_body.text=str(note_entries[index]["body"]) if valid else ""
+	if valid: note_list.select(index)
+	note_loading=false
+
+func _new_note() -> void:
+	note_entries.append({"title":"Новая запись","body":""})
+	_rebuild_notes()
+	_open_note(note_entries.size()-1)
+	_save_notes()
+	note_title.grab_focus()
+	note_title.select_all()
+
+func _note_changed() -> void:
+	if note_loading or note_index<0 or note_index>=note_entries.size(): return
+	if note_body.text.length()>30000:
+		note_loading=true
+		note_body.text=note_body.text.left(30000)
+		note_loading=false
+	note_entries[note_index]={"title":note_title.text,"body":note_body.text}
+	note_list.set_item_text(note_index,note_title.text if not note_title.text.strip_edges().is_empty() else "Без названия")
+	_save_notes()
+
+func _save_notes() -> void:
+	note_status.text="Сохранено на этом ПК • %d записей"%note_entries.size() if Notes.write(note_key,note_entries)==OK else "Ошибка сохранения заметок."
+
+func _confirm_delete_note() -> void:
+	if note_index<0: return
+	var index:=note_index
+	var dialog:=ConfirmationDialog.new()
+	dialog.title="Удалить запись?"
+	dialog.dialog_text="Запись будет удалена из личного журнала."
+	add_child(dialog)
+	dialog.confirmed.connect(func():
+		note_entries.remove_at(index)
+		_rebuild_notes()
+		_open_note(mini(index,note_entries.size()-1))
+		_save_notes()
+		dialog.queue_free()
+	)
+	dialog.canceled.connect(dialog.queue_free)
+	dialog.popup_centered()

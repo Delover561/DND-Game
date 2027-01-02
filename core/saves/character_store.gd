@@ -190,3 +190,16 @@ static func update_skills(id: String, ranks: Dictionary) -> Error:
 	config.set_value("character","skills",ranks)
 	config.set_value("meta","updated",int(Time.get_unix_time_from_system()))
 	return _write_config(config,id)
+
+
+## Atomically store backpack and progression together, preserving portrait, notes and skills.
+static func update_inventory(id: String,inventory: Dictionary,progress: Dictionary) -> Error:
+	if not valid_id(id) or not Inventory.validate(inventory) or not Progress.valid(progress,int(inventory["hp"])): return ERR_INVALID_DATA
+	var config:=ConfigFile.new()
+	var error:=config.load(DIRECTORY.path_join(id+".cfg"))
+	if error!=OK: return error
+	if config.get_value("meta","version",0)!=VERSION or config.get_value("meta","id","")!=id: return ERR_INVALID_DATA
+	config.set_value("character","inventory",inventory)
+	config.set_value("character","progress",progress)
+	config.set_value("meta","updated",int(Time.get_unix_time_from_system()))
+	return _write_config(config,id)

@@ -1,4 +1,11 @@
 extends RefCounted
+const Rest = preload("res://core/session/rest_model.gd")
+const Inventory = preload("res://core/characters/character_inventory.gd")
+const Items = preload("res://core/characters/inventory_actions.gd")
+const DamageDice = preload("res://core/session/dice_rules.gd")
+const Advancement = preload("res://core/characters/level_advancement.gd")
+const Progress = preload("res://core/characters/character_progress.gd")
+const Magic = preload("res://core/characters/spellcasting.gd")
 const NPC = preload("res://core/session/npc_dialogue.gd")
 const Chest = preload("res://core/session/chest_data.gd")
 ## Pure world-state model. Only the server changes it during a session.
@@ -202,7 +209,7 @@ const PREPARED_MAP_FILE := "user://world_maps/prepared_map.cfg"
 const MAX_SPAWNS := 7
 
 static func empty() -> Dictionary:
-	return {"entities":{},"journal":[],"width":WIDTH,"height":HEIGHT,"fog":{},"quests":[],"spawns":{}}
+	return {"entities":{},"journal":[],"width":WIDTH,"height":HEIGHT,"fog":{},"quests":[],"spawns":{},"clock":480}
 
 static func dimensions(state: Dictionary) -> Vector2i:
 	return Vector2i(clampi(int(state.get("width",WIDTH)),MIN_MAP,MAX_MAP),clampi(int(state.get("height",HEIGHT)),MIN_MAP,MAX_MAP))
@@ -384,16 +391,24 @@ static func from_players(players: Dictionary) -> Dictionary:
 		var e := entity(CLASS_ASSET.get(profile["class"],"warrior"),cell)
 		e["name"] = profile["name"]
 		e["class"] = profile["class"]
-		e["level"] = int(profile.get("level",1))
+		e["xp"] = clampi(int(profile.get("xp",Progress.threshold(int(profile.get("level",1))))),0,Progress.MAX_XP)
+		e["advance"] = Progress.advance(profile,Progress.level_for(e["xp"]))
+		e["level"] = int(e["advance"]["level"])
 		e["speed"] = int(profile.get("speed",30))
 		e["loot"] = {}
+		e["inventory"]=Inventory.from_profile(profile)
+		e["inventory"]["layout"]=Items.layout(e["inventory"])
 		e["dex_mod"] = floori((float(profile.get("attributes",{}).get("dexterity",10))-10.0)/2.0)
+		e["int_mod"] = floori((float(profile.get("attributes",{}).get("intelligence",10))-10.0)/2.0)
+		e["attributes"] = profile.get("attributes",{}).duplicate(true)
 		e["owner"] = int(peer_id)
 		e["player"] = true
 		e["team"] = "ally"
 		e["hp"] = int(profile["hp"])
 		e["max_hp"] = int(profile["max_hp"])
 		e["ac"] = int(profile["ac"])
+		Magic.ensure(e)
+		Rest.restore_resources(e,profile)
 		state["entities"]["hero_%d" % int(peer_id)] = e
 		index += 1
 	# Initial scenery is fully editable, not baked into the background.
@@ -635,6 +650,7 @@ static func chest_command(state: Dictionary,actor: int,id: String,op: String,arg
 			if not Chest.add(loot,item,80):
 				return {"ok":false,"message":"Нет места в сумке добычи."}
 			hero["loot"] = loot
+			if hero.has("inventory"): hero["inventory"]["layout"]=Items.layout(hero["inventory"],loot)
 			data["items"].erase(args["item"])
 			append_log(state,"%s забирает: %s × %d."%[hero["name"],item["name"],item["qty"]])
 			return {"ok":true,"message":"Добыча получена: %s × %d."%[item["name"],item["qty"]]}
@@ -644,12 +660,9 @@ static func roll_exploration(state: Dictionary,actor: int,sides: int,count: int,
 	var hero: Dictionary = state["entities"].get("hero_%d"%actor,{})
 	if hero.is_empty() or int(hero.get("owner",0))!=actor or sides not in [4,6,8,10,12,20,100] or count<1 or count>10 or absi(modifier)>30:
 		return false
-	var values: Array[int] = []
-	var total := modifier
-	for _i in range(count):
-		var face := randi_range(1,sides)
-		values.append(face)
-		total += face
+	var batch:=DamageDice.roll(count,sides,modifier)
+	var values: Array=batch["values"]
+	var total:=int(batch["total"])
 	var roll := {"id":Crypto.new().generate_random_bytes(8).hex_encode(),"actor":actor,"sides":sides,"count":count,"modifier":modifier,"values":values,"total":total,"name":hero["name"]}
 	state["last_roll"] = roll
 	var faces := PackedStringArray()
@@ -698,6 +711,7 @@ static func move(state: Dictionary, id: String, cell: Vector2i, actor: int) -> b
 		return false
 	if e["cell"] == cell:
 		return false
+	if e.get("player",false) and actor!=1 and Rest.active(e): return false
 	var old_cell: Vector2i = e["cell"]
 	if actor != 1:
 		var route := player_route(state,id,cell)
@@ -710,6 +724,9 @@ static func move(state: Dictionary, id: String, cell: Vector2i, actor: int) -> b
 		e.erase("route_start")
 	if e["kind"] == "creature" and cell.x != old_cell.x:
 		e["facing"] = 1 if cell.x > old_cell.x else -1
+	if e.get("player",false):
+		if Rest.active(e): Rest.interrupt(state,e,"перемещение мастером")
+		Rest.leave_recovery(e)
 	e["cell"] = cell
 	return true
 
@@ -779,6 +796,7 @@ static func update(state: Dictionary, id: String, changes: Dictionary) -> bool:
 					e[key] = clampi(value,0,100)
 	if not area_free(state,e["cell"],footprint(e),id):
 		return false
+	if e.get("player",false) and int(e["hp"])<int(state["entities"][id]["hp"]): Rest.interrupt(state,e,"получен урон")
 	state["entities"][id] = e
 	return true
 
@@ -792,6 +810,7 @@ static func append_log(state: Dictionary, text: String) -> void:
 
 static func visible_state(state: Dictionary, master: bool, viewer: int = 0) -> Dictionary:
 	var result := empty()
+	result["clock"]=Rest.clock(state)
 	if master:
 		result["spawns"] = state.get("spawns",{}).duplicate()
 	result["width"] = dimensions(state).x
@@ -808,7 +827,7 @@ static func visible_state(state: Dictionary, master: bool, viewer: int = 0) -> D
 		# The party sidebar receives stats, never a hidden ally's location or route.
 		if e.get("player",false):
 			var member := {}
-			for key in ["name","owner","asset","hp","max_hp","class","level","ac","player"]:
+			for key in ["name","owner","asset","hp","max_hp","class","level","xp","ac","player","offline"]:
 				if e.has(key):
 					member[key] = e[key]
 			result["party"][id] = member
@@ -823,6 +842,7 @@ static func visible_state(state: Dictionary, master: bool, viewer: int = 0) -> D
 					entity_copy["chest"] = Chest.view(e.get("chest",Chest.empty()),viewer,viewer>1 and can_interact(state,viewer,id))
 				if e.get("player",false) and int(e.get("owner",0))!=viewer:
 					entity_copy.erase("loot")
+					entity_copy.erase("inventory")
 			result["entities"][id] = entity_copy
 	result["journal"] = state["journal"].duplicate()
 	if state.has("combat"):
@@ -948,3 +968,41 @@ static func load_map(state: Dictionary,path: String = MAP_FILE,spawn_heroes: boo
 	state["height"] = height
 	state["fog"] = clean_fog(state,config.get_value("map","fog",{}))
 	return true
+
+
+# Only called by the host or offline master. Per-hero amount; "all" awards each member.
+static func award_xp(state: Dictionary,id: String,amount: int) -> bool:
+	if amount<1 or amount>1000000 or state.get("combat",{}).get("active",false): return false
+	var changed:=false
+	for key in state.get("entities",{}):
+		var e: Dictionary=state["entities"][key]
+		if not e.get("player",false) or (key!=id and id!="all"): continue
+		var old:=int(e.get("xp",Progress.threshold(int(e.get("level",1)))))
+		var previous_level:=int(e.get("level",1))
+		var total:=mini(Progress.MAX_XP,old+amount)
+		if total==old: continue
+		e["xp"]=total
+		var note: String="%s получил +%d XP."%[e["name"],total-old]
+		if Progress.level_for(total)>previous_level: note+=" Доступно повышение уровня!"
+		append_log(state,note)
+		changed=true
+	return changed
+
+
+static func level_up(state: Dictionary,actor: int,op: String,args: Dictionary) -> bool:
+	if actor<=1 or state.get("combat",{}).get("active",false): return false
+	var e: Dictionary=state.get("entities",{}).get("hero_%d"%actor,{})
+	if int(e.get("owner",0))!=actor or Rest.active(e): return false
+	if not Advancement.apply(e,op,args): return false
+	if op=="confirm": append_log(state,"%s достиг уровня %d!"%[e["name"],e["level"]])
+	return true
+
+
+static func inventory_command(state: Dictionary,actor: int,op: String,args: Dictionary) -> Dictionary:
+	if actor<=1 or state.get("combat",{}).get("active",false) or args.size()>3:
+		return {"ok":false,"message":"Снаряжение можно менять вне боя."}
+	var hero: Dictionary=state.get("entities",{}).get("hero_%d"%actor,{})
+	if int(hero.get("owner",0))!=actor: return {"ok":false,"message":"Это не ваш персонаж."}
+	var result:=Items.action(hero,op,args)
+	if result.get("ok",false) and op=="use": append_log(state,"%s: %s"%[hero["name"],result["message"]])
+	return result

@@ -1,6 +1,7 @@
 extends Control
 ## Ornate original antique-gold combat dossier, with inset jewel-toned meters.
 signal chosen(id: String)
+const Magic = preload("res://core/characters/spellcasting.gd")
 const GOLD := Color("#dcbf83")
 const LIGHT := Color("#f3e5c4")
 const MUTED := Color("#ac9a7c")
@@ -10,6 +11,9 @@ var level := 0
 var hp := 0
 var max_hp := 0
 var mana := Vector2i.ZERO
+var wizard := false
+var effects: Array=[]
+var temp_hp := 0
 var ac := 0
 var initiative := 0
 var state_text := ""
@@ -21,7 +25,7 @@ var active := false
 var hovered := false
 
 func _ready() -> void:
-	custom_minimum_size=Vector2(164,112)
+	custom_minimum_size=Vector2(164,138 if not effects.is_empty() or temp_hp>0 else 112)
 	mouse_filter=Control.MOUSE_FILTER_STOP
 	mouse_default_cursor_shape=Control.CURSOR_POINTING_HAND if active else Control.CURSOR_ARROW
 	mouse_entered.connect(func(): hovered=true; queue_redraw())
@@ -103,11 +107,20 @@ func _draw() -> void:
 		_text("Ур.%d" % level,Vector2(size.x-44,22),10,GOLD,32,HORIZONTAL_ALIGNMENT_RIGHT)
 	_text(state_text,Vector2(46,36),10,team_color if active else MUTED,size.x-58)
 	_meter(44,"ХП",hp,max_hp,Color("#813a38"),Color("#d57665"))
-	_meter(65,"МП",mana.x,mana.y,Color("#33568a"),Color("#81b7e5"))
+	_meter(65,"ЯЧ" if wizard else "МП",mana.x,mana.y,Color("#33568a"),Color("#81b7e5"))
 	var dx:=size.x*0.5
 	_diamond(Vector2(dx,96),3.5,edge)
 	_text("КД %d" % ac,Vector2(12,100),12,GOLD,dx-23,HORIZONTAL_ALIGNMENT_CENTER)
 	_text("ИН %d" % initiative,Vector2(dx+10,100),12,LIGHT,dx-22,HORIZONTAL_ALIGNMENT_CENTER)
+	var pos:=Vector2(17,121)
+	for key in effects:
+		if not Magic.CONDITIONS.has(key): continue
+		var d: Dictionary=Magic.CONDITIONS[key]
+		var color:=Color(d["color"])
+		_frame(Rect2(pos-Vector2(10,11),Vector2(20,21)),Color("#181611"),color,4)
+		_text(d["icon"],pos+Vector2(-7,5),14,color)
+		pos.x+=23
+	if temp_hp>0: _text("+%d ХП"%temp_hp,pos+Vector2(-8,5),11,Color("#90c5df"))
 	if is_current:
 		_diamond(Vector2(size.x-9,8),4.0,Color("#ffe2a1"))
 

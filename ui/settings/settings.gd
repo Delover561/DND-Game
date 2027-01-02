@@ -1,5 +1,9 @@
 extends Control
 
+signal adventure_closed
+var adventure_table: Control
+var adventure_panel: VBoxContainer
+
 const RESOLUTIONS = [
 	Vector2i(1280, 720), Vector2i(1600, 900),
 	Vector2i(1920, 1080), Vector2i(2560, 1080),
@@ -119,6 +123,8 @@ func build_interface() -> void:
 	add_tab(tab_row, "graphics", "Графика")
 	add_tab(tab_row, "audio", "Звук")
 	add_tab(tab_row, "interface", "Интерфейс")
+	if is_instance_valid(adventure_table):
+		add_tab(tab_row, "adventure", "Приключение")
 	content.add_child(HSeparator.new())
 
 	graphics_panel = new_section(content, 8)
@@ -127,12 +133,15 @@ func build_interface() -> void:
 	build_graphics_panel()
 	build_audio_panel()
 	build_interface_panel()
+	if is_instance_valid(adventure_table):
+		adventure_panel = new_section(content, 9)
+		build_adventure_panel()
 
 	content.add_child(HSeparator.new())
 	var actions := HBoxContainer.new()
 	actions.add_theme_constant_override("separation", 10)
 	content.add_child(actions)
-	make_button(actions, "Назад", _on_back)
+	make_button(actions, "Вернуться в игру" if is_instance_valid(adventure_table) else "Назад", _on_back)
 	make_button(actions, "Применить", _on_apply)
 
 	status_label = add_label(content, "", 16)
@@ -160,6 +169,7 @@ func show_tab(tab_name: String) -> void:
 	graphics_panel.visible = tab_name == "graphics"
 	audio_panel.visible = tab_name == "audio"
 	interface_panel.visible = tab_name == "interface"
+	if is_instance_valid(adventure_panel): adventure_panel.visible = tab_name == "adventure"
 	for key in tabs:
 		tabs[key].set_pressed_no_signal(key == tab_name)
 	status_label.text = ""
@@ -500,6 +510,9 @@ func _on_mode_changed(index: int) -> void:
 func _on_apply() -> void:
 	if awaiting_confirmation:
 		return
+	if current_tab == "adventure":
+		status_label.text = "Настройки приключения применены"
+		return
 	if current_tab == "interface":
 		InterfaceManager.apply_settings(pending_theme, pending_glow)
 		InterfaceManager.save_settings()
@@ -533,6 +546,9 @@ func _on_back() -> void:
 	if awaiting_confirmation:
 		return
 	AudioManager.save_settings()
+	if is_instance_valid(adventure_table):
+		adventure_closed.emit()
+		return
 	get_tree().change_scene_to_file("res://ui/main_menu/main_menu.tscn")
 
 
@@ -603,3 +619,22 @@ func restore_settings() -> void:
 	vsync_check.button_pressed = GraphicsConfig.vsync
 	_on_mode_changed(GraphicsConfig.screen_mode)
 	status_label.text = "Предыдущие настройки восстановлены"
+
+
+func build_adventure_panel() -> void:
+	var grid := CheckBox.new()
+	grid.text = "Показывать сетку"
+	grid.button_pressed = adventure_table.board.grid_visible
+	grid.toggled.connect(func(value: bool): adventure_table.board.grid_visible = value)
+	adventure_panel.add_child(grid)
+	make_button(adventure_panel,"Вся карта",adventure_table.board.reset_camera)
+	add_label(adventure_panel,"Моя громкость музыки приключения",16)
+	var slider := HSlider.new()
+	slider.min_value=0.0
+	slider.max_value=1.0
+	slider.step=0.01
+	slider.value=adventure_table.session_music.personal
+	slider.value_changed.connect(adventure_table.session_music._personal_changed)
+	adventure_panel.add_child(slider)
+	var hint:=add_label(adventure_panel,"Настройки действуют только на вашем компьютере. Сетевая игра не ставится на паузу.",14)
+	hint.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
