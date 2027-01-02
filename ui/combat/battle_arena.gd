@@ -3,6 +3,8 @@ extends Control
 signal target_selected(id: String)
 signal action_impact
 signal action_finished
+const SpellFrames = preload("res://ui/combat/spell_frames.gd")
+const DamageDice = preload("res://core/session/dice_rules.gd")
 const Dice = preload("res://ui/combat/d20_roll_visual.gd")
 const Motion = preload("res://ui/components/creature_motion.gd")
 const RigPool = preload("res://ui/components/creature_rig_pool.gd")
@@ -125,6 +127,7 @@ func _caption(value: String,center: Vector2,font_size: int,color: Color) -> void
 	draw_string(font,point,value,HORIZONTAL_ALIGNMENT_LEFT,-1,font_size,color)
 
 func _is_ranged() -> bool:
+	if SpellFrames.COLORS.has(action.get("spell","")): return true
 	var kind: String=action.get("kind","")
 	var card: String=action.get("card","")
 	if kind in ["force","heal","self_heal"]: return true
@@ -161,6 +164,7 @@ func _pose(id: String,defeated: bool) -> Array:
 		if id==action.get("target") and id!=action.get("actor") and action.get("hit",false) and action.get("kind") in ["attack","force"] and t>=IMPACT and t<0.82:
 			return ["hit",(t-IMPACT)/(0.82-IMPACT)]
 		if id==action.get("actor"):
+			if SpellFrames.COLORS.has(action.get("spell","")): return ["cast_"+str(action["spell"]),clampf(t/0.88,0,1)]
 			if action.get("kind")=="guard": return ["guard",clampf(t/0.8,0,1)]
 			if _is_ranged(): return ["cast",clampf(t/0.88,0,1)]
 			if action.get("kind")=="attack":
@@ -237,7 +241,10 @@ func _draw_action() -> void:
 	var target_point: Vector2 = _animated_feet(action["target"])-Vector2(0,positions[action["target"]]["extent"]*0.45)
 	var progress := clampf((action_time-0.17)/(IMPACT-0.17),0.0,1.0)
 	var kind: String = action.get("kind","")
-	if _is_ranged() and kind in ["attack","force","heal","self_heal"] and positions.has(action.get("actor")) and progress > 0 and progress < 1:
+	if SpellFrames.COLORS.has(action.get("spell","")) and positions.has(action.get("actor")):
+		var source := _animated_feet(action["actor"])-Vector2(0,positions[action["actor"]]["extent"]*.69)
+		SpellFrames.draw(self,action["spell"],source,target_point,float(positions[action["actor"]]["extent"]),action_time,bool(action.get("hit",false)))
+	elif _is_ranged() and kind in ["attack","force","heal","self_heal"] and positions.has(action.get("actor")) and progress > 0 and progress < 1:
 		var source := _animated_feet(action["actor"])-Vector2(0,positions[action["actor"]]["extent"]*0.5)
 		var orb := source.lerp(target_point,progress)
 		var col:=Color("#a4eea0") if kind in ["heal","self_heal"] else (Color("#ffa361") if action.get("card","")=="fire" or snapshot["entities"][action["actor"]]["asset"]=="boss_dragon" else Color("#a3d8ff"))
@@ -256,6 +263,11 @@ func _draw_action() -> void:
 			point.x=clampf(point.x, minf(size.x*.5,105.0),maxf(size.x*.5,size.x-105.0))
 			_caption(label,point,20,Color("#a8e7a0") if action.get("hit",false) else Color("#e9b9a2"))
 		if not damage.is_empty(): _caption(damage,target_point-Vector2(0,lift+10),24,GREEN if hp_delta>0 else Color("#ffd2ad"))
+		var groups: Array=action.get("damage_rolls",[])
+		if not groups.is_empty():
+			var detail:=DamageDice.describe(groups)
+			if detail.length()>80: detail="Бросок костей: %d"%int(action.get("rolled_amount",0))
+			_caption(detail,Vector2(size.x*.5,maxf(20,size.y-22)),14,GOLD)
 
 func _hit(point: Vector2) -> String:
 	# Prefer visible frontmost sprite, then the ground contact point.

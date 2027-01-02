@@ -1,5 +1,5 @@
 extends RefCounted
-## Local draft inventory. Quantities include equipped copies.
+## Inventory, including equipped copies and saved backpack layout.
 const SLOTS: Array[String] = ["head", "armor", "main_hand", "off_hand", "feet", "amulet"]
 const SLOT_NAMES: Array[String] = ["Голова", "Доспех", "Основная рука", "Вторая рука", "Обувь", "Амулет"]
 const MAX_ITEMS := 80
@@ -38,7 +38,26 @@ static func validate(data: Variant) -> bool:
 		var id: Variant = equipped[slot]
 		if not SLOTS.has(slot) or not id is String or not items.has(id) or items[id]["slot"] != slot:
 			return false
+		if int(items[id]["quantity"])<equipped.values().count(id): return false
+	var positions: Variant=data.get("layout",{})
+	if not positions is Dictionary or positions.size()>160: return false
+	var used: Dictionary={}
+	for key in positions:
+		var index: Variant=positions[key]
+		if not key is String or key.length()>80 or not (key.begins_with("local:") or key.begins_with("loot:")) or not index is int or index<0 or index>=168 or used.has(index): return false
+		used[index]=true
 	return true
+
+static func clean(raw: Variant) -> Dictionary:
+	if not validate(raw): return {}
+	var data:=empty()
+	for key in STATS: data[key]=raw[key]
+	for id in raw["items"]:
+		var item: Dictionary=raw["items"][id]
+		data["items"][id]={"name":item["name"],"slot":item["slot"],"quantity":item["quantity"]}
+	data["equipped"]=raw["equipped"].duplicate()
+	data["layout"]=raw.get("layout",{}).duplicate()
+	return data
 
 static func available(data: Dictionary, id: String) -> int:
 	if not data["items"].has(id):
@@ -119,3 +138,12 @@ static func starting(class_id: String, attrs: Dictionary, race_id: String, manua
 	else:
 		data["ac"] = maxi(0, 10 + dexterity)
 	return data
+
+static func from_profile(profile: Dictionary) -> Dictionary:
+	var result:=clean(profile.get("inventory",{}))
+	if result.is_empty():
+		result=starting(str(profile.get("class","warrior")),profile.get("attributes",{}),str(profile.get("race","human")),false)
+		result["hp"]=clampi(int(profile.get("max_hp",10))-int(profile.get("advance",{}).get("hp_bonus",0)),1,9999)
+		result["ac"]=clampi(int(profile.get("ac",10)),0,100)
+		result["speed"]=clampi(int(profile.get("speed",30)),0,300)
+	return result

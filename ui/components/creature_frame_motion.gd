@@ -2,10 +2,10 @@ extends Node2D
 ## Whole-figure, frame-by-frame animation. No separate limbs, bones or meshes.
 ## Original atlas art is always used in the idle stance and on missing frames.
 const Layout = preload("res://ui/components/creature_frame_layout.gd")
-const ASSETS := ["warrior", "goblin", "wolf"]
+const ASSETS := ["warrior", "goblin", "wolf", "mage"]
 const ORIGINAL := "res://assets/world/props_atlas.png"
 const FRAME_DIR := "res://assets/world/frames/"
-const BASE := {"warrior":[0,Vector2(.58,.96)],"goblin":[4,Vector2(.47,.93)],"wolf":[6,Vector2(.50,.87)]}
+const BASE := {"warrior":[0,Vector2(.58,.96)],"goblin":[4,Vector2(.47,.93)],"wolf":[6,Vector2(.50,.87)],"mage":[1,Vector2(.51,.95)]}
 const DURATION := {"idle":2.5,"walk":.55,"windup":.14,"attack":.55,"guard":.8,"hit":.32,"cast":.88,"dead":1.0}
 static var cached: Dictionary = {}
 var asset := ""
@@ -62,6 +62,21 @@ func clip_length(mode: String) -> float:
 # Indices refer to 4x4 complete-figure atlas. -1 is the exact original sprite.
 func frame_index(mode: String, time: float, phase: float=0.0) -> int:
 	var t := clampf(time,0.0,1.0)
+	if asset=="mage":
+		if mode.begins_with("cast"):
+			if t<.16: return 4
+			if t<.40: return 5
+			if t<.71:
+				match mode:
+					"cast_fire","cast_fireball","cast_burning","cast_scorch": return 12
+					"cast_frost": return 13
+					"cast_shock","cast_thunder": return 14
+					"cast_false_life": return 15
+					_: return 6
+			return 7 if t<.94 else -1
+		if mode=="guard": return 9 if t>.2 else 8
+		if mode=="hit": return 10 if t<.65 else 11
+		if mode=="dead": return -1
 	match mode:
 		"walk": return posmod(floori((time+phase*.025)*8.0),4)
 		"windup": return -1 if t<.35 else 4

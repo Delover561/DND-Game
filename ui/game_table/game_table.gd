@@ -1,4 +1,27 @@
 extends Control
+var settings_layer: CanvasLayer
+var settings_overlay: Control
+var reconnect_window: AcceptDialog
+var reconnect_message: Label
+var reconnect_retry: Button
+const NetBadge = preload("res://ui/components/network_badge.gd")
+const Campaign = preload("res://core/saves/campaign_store.gd")
+const CampaignWindow = preload("res://ui/game_table/campaign_window.gd")
+const CampaignUI = preload("res://ui/components/inventory_skin.gd")
+var campaign_window: AcceptDialog
+var preview_campaign_id := ""
+var preview_campaign_name := "Предпросмотр приключения"
+const Rest = preload("res://core/session/rest_model.gd")
+const RestWindow = preload("res://ui/game_table/rest_window.gd")
+var rest_window: AcceptDialog
+var rest_clock_label: Label
+var master_rest_button: Button
+const InventoryData = preload("res://core/characters/character_inventory.gd")
+const InventoryItems = preload("res://core/characters/inventory_actions.gd")
+const InventoryPanel = preload("res://ui/components/inventory_panel.gd")
+var battle_inventory: AcceptDialog
+var battle_inventory_panel: VBoxContainer
+const Progress = preload("res://core/characters/character_progress.gd")
 const World = preload("res://core/session/world_model.gd")
 const Combat = preload("res://core/session/combat_model.gd")
 const CombatScreen = preload("res://ui/combat/combat_screen.gd")
@@ -107,6 +130,10 @@ class CategoryIcon extends Control:
 				_line([Vector2(5,24),Vector2(21,24)])
 
 @export var preview_as_player := false
+@export var preview_as_mage := false
+@export var preview_xp := 0
+@export var preview_inventory_demo := false
+@export var preview_rest_demo := false
 @export var preparation_mode := false
 var spawn_select: OptionButton
 var spawn_button: Button
@@ -194,9 +221,22 @@ func _ready() -> void:
 			World.load_map(state,World.PREPARED_MAP_FILE)
 	elif offline:
 		demo_players = {2:{"character":{"class":"warrior","name":"Альрик","hp":12,"max_hp":12,"ac":18,"race":"human","speed":30,"attributes":{"strength":16,"dexterity":12,"constitution":14,"intelligence":10,"wisdom":10,"charisma":10}}},3:{"character":{"class":"mage","name":"Элира","hp":8,"max_hp":8,"ac":11,"race":"elf","speed":30}}}
+		if preview_as_mage:
+			demo_players[2]["character"]={"class":"mage","name":"Элира","hp":10,"max_hp":10,"ac":12,"race":"elf","level":1,"speed":30,"attributes":{"strength":8,"dexterity":14,"constitution":14,"intelligence":16,"wisdom":12,"charisma":10}}
 		if preview_as_player:
 			demo_players[4] = {"character":{"class":"cleric","name":"Бран","hp":10,"max_hp":10,"ac":16,"race":"dwarf","speed":25}}
+		if preview_rest_demo:
+			demo_players[2]["character"]["level"]=3
+			demo_players[2]["character"]["xp"]=900
+			demo_players[2]["character"]["hp"]=5
 		state = World.from_players(demo_players)
+		if preview_xp>0: World.award_xp(state,"hero_2",preview_xp)
+		if preview_inventory_demo:
+			var hero: Dictionary=state["entities"]["hero_2"]
+			hero["hp"]=maxi(1,int(hero["max_hp"])-7)
+			InventoryData.add_item(hero["inventory"],"Стальной щит","off_hand")
+			InventoryData.add_item(hero["inventory"],"Кожаный доспех","armor")
+			hero["inventory"]["layout"]=InventoryItems.layout(hero["inventory"])
 		World.spawn(state,"goblin",Vector2i(16,6))
 		World.spawn(state,"guard",Vector2i(10,12))
 		if preview_as_player:
@@ -210,6 +250,8 @@ func _ready() -> void:
 		NetworkManager.npc_result.connect(_npc_result)
 		NetworkManager.npc_notice.connect(_npc_notice)
 		NetworkManager.connection_lost.connect(_connection_lost)
+		NetworkManager.reconnect_status.connect(_show_reconnect)
+		NetworkManager.reconnected.connect(_on_reconnected)
 		NetworkManager.players_updated.connect(_network_update)
 	_build()
 	_refresh()
@@ -400,7 +442,7 @@ func _build() -> void:
 	add_child(layout)
 	layout.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	var header := _row(layout)
-	_label(header,"DND-Game",21)
+	_settings_title(header)
 	_label(header,"ПУЛЬТ МАСТЕРА" if master else "АВАНТЮРИСТ",17)
 	var location := _label(header,"Подготовка приключения" if preparation_mode else "Лесная поляна" + ("  •  Предпросмотр" if offline else ""),15,MUTED)
 	location.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -410,6 +452,7 @@ func _build() -> void:
 		map_size_button = _button(header,"Размер карты",_open_map_size)
 		_button(header,"Сохранить карту",_save_map)
 		_button(header,"Загрузить карту",_confirm_load)
+		if not preparation_mode: _button(header,"Кампания",_open_campaign)
 	_button(header,"Выйти",_confirm_leave)
 	var main := _row(layout)
 	main.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -477,6 +520,8 @@ func _build() -> void:
 	log_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	if master and not preparation_mode:
 		_button(journal_header,"Задания",_open_quest_editor)
+		rest_clock_label=_label(journal_header,Rest.clock_text(state),13,MUTED)
+		master_rest_button=_button(journal_header,"Отдых",_confirm_rest)
 	journal = RichTextLabel.new()
 	journal.bbcode_enabled = false
 	journal.custom_minimum_size.y = 68
@@ -898,6 +943,13 @@ func _network_update() -> void:
 
 func _refresh() -> void:
 	board.update_state(state)
+	if is_instance_valid(rest_clock_label): rest_clock_label.text=Rest.clock_text(state)
+	if is_instance_valid(master_rest_button):
+		var pending_count:=0
+		for e in state.get("entities",{}).values():
+			if e.get("player",false) and Rest.phase(e)=="requested": pending_count+=1
+		master_rest_button.text="Отдых (%d)"%pending_count if pending_count>0 else "Отдых"
+	if is_instance_valid(rest_window) and rest_window.visible: rest_window.refresh(state)
 	if map_size_button != null:
 		var dims := World.dimensions(state)
 		map_size_button.text = "Карта %d×%d" % [dims.x,dims.y]
@@ -959,8 +1011,14 @@ func _refresh_roster() -> void:
 		b.tooltip_text = "%s • клетка %d, %d" % [e["name"],e["cell"].x+1,e["cell"].y+1]
 		if enemy_view and bool(e["hidden"]):
 			_label(name_column,"Скрыт от игроков",11,MUTED)
+		elif e.get("offline",false):
+			_label(name_column,"Нет связи",11,Color("#d09a6b"))
 		elif int(e["hp"]) <= 0:
 			_label(name_column,"Повержен",11,MUTED)
+		if master and not offline and not enemy_view:
+			var ping:=NetBadge.new()
+			content.add_child(ping)
+			ping.setup(int(e["owner"]),false,e.get("offline",false))
 		_label(content,"HP %d/%d  •  КБ %d" % [e["hp"],e["max_hp"],e["ac"]],12,MUTED)
 		var bar := ProgressBar.new()
 		bar.show_percentage = false
@@ -971,6 +1029,16 @@ func _refresh_roster() -> void:
 		bar.add_theme_stylebox_override("fill",_style(hp_color,hp_color,0))
 		content.add_child(bar)
 		if master and not enemy_view:
+			var xp:=int(e.get("xp",0))
+			var level:=int(e.get("level",1))
+			_label(content,"Ур. %d • %d XP"%[level,xp],12,GOLD)
+			var xp_bar:=ProgressBar.new()
+			xp_bar.show_percentage=false
+			xp_bar.custom_minimum_size.y=5
+			xp_bar.max_value=maxi(1,Progress.threshold(level+1)-Progress.threshold(level))
+			xp_bar.value=xp-Progress.threshold(level) if level<20 else 1
+			content.add_child(xp_bar)
+			_button(content,"+ Опыт",_open_xp_award.bind(id))
 			var grab := _button(content,"Перенести",_grab_hero.bind(id))
 			grab.tooltip_text = "Выделить героя на карте; затем перетащить фигурку ЛКМ."
 		if enemy_view:
@@ -1305,10 +1373,10 @@ func _send_chat() -> void:
 	chat.clear()
 
 func _confirm_leave() -> void:
-	if leave_dialog == null:
+	if not is_instance_valid(leave_dialog):
 		leave_dialog = ConfirmationDialog.new()
 		leave_dialog.title = "Покинуть приключение?"
-		leave_dialog.dialog_text = "Несохранённые изменения карты будут потеряны." if master else "Вы отключитесь от комнаты."
+		leave_dialog.dialog_text = "Несохранённые изменения будут потеряны. Для полного сохранения используйте кнопку «Кампания»." if master and not preparation_mode else "Несохранённые изменения карты будут потеряны." if master else "Вы отключитесь от комнаты."
 		add_child(leave_dialog)
 		leave_dialog.confirmed.connect(_leave)
 	leave_dialog.popup_centered()
@@ -1328,6 +1396,12 @@ func _refresh_battle() -> void:
 	map_layout.visible = not combat_screen.visible
 	if combat_screen.visible and is_instance_valid(player_hud):
 		player_hud.close_popups()
+	if is_instance_valid(battle_inventory):
+		if not Combat.active(state):
+			battle_inventory.hide()
+			battle_inventory.queue_free()
+		elif is_instance_valid(battle_inventory_panel):
+			_refresh_battle_inventory()
 	if not Combat.active(state) and state.has("combat"):
 		status.text = str(state["combat"].get("message","Бой завершён."))
 
@@ -1382,3 +1456,263 @@ func _open_fight_dialog() -> void:
 		dialog.queue_free())
 	dialog.canceled.connect(dialog.queue_free)
 	dialog.popup_centered()
+
+
+func _confirm_rest() -> void:
+	if preparation_mode or Combat.active(state): return
+	if is_instance_valid(rest_window):
+		rest_window.hide()
+		rest_window.queue_free()
+	rest_window=RestWindow.new()
+	add_child(rest_window)
+	rest_window.setup(self)
+	rest_window.present()
+
+func rest_action(op: String,args: Dictionary) -> Dictionary:
+	if preparation_mode: return {"ok":false,"message":"Отдых доступен в приключении."}
+	if not offline: return NetworkManager.rest_command(op,args)
+	var result: Dictionary
+	if preview_rest_demo and not master and op in ["advance","resume"]:
+		var a:=args.duplicate()
+		a["id"]=Combat.hero_id(local_peer_id())
+		result=Rest.command(state,1,op,a)
+	else:
+		result=Rest.command(state,local_peer_id(),op,args)
+		if preview_rest_demo and not master and op=="request" and result.get("ok",false):
+			result=Rest.command(state,1,"approve",{"id":Combat.hero_id(local_peer_id())})
+	if result.get("ok",false): _refresh()
+	return result
+
+func prepare_spells(prepared: Array,cantrips: Array) -> bool:
+	if master or Combat.active(state): return false
+	if offline:
+		var ok := Combat.prepare_magic(state,local_peer_id(),prepared,cantrips)
+		if ok: _refresh()
+		return ok
+	return NetworkManager.prepare_spells(prepared,cantrips)==OK
+
+
+func _open_xp_award(id: String) -> void:
+	if not master or preparation_mode: return
+	if Combat.active(state):
+		status.text="Начислите опыт после завершения боя."
+		return
+	var hero: Dictionary=state["entities"].get(id,{})
+	if not hero.get("player",false): return
+	var dialog:=ConfirmationDialog.new()
+	dialog.title="Награда за приключение"
+	dialog.ok_button_text="Начислить опыт"
+	add_child(dialog)
+	var col:=_column(dialog,340)
+	_label(col,"Герой: "+str(hero["name"]),19)
+	_label(col,"Количество опыта на каждого получателя",13,MUTED)
+	var amount:=SpinBox.new()
+	amount.min_value=1
+	amount.max_value=1000000
+	amount.value=100
+	amount.step=1
+	col.add_child(amount)
+	var everyone:=CheckBox.new()
+	everyone.text="Начислить каждому герою отряда"
+	col.add_child(everyone)
+	dialog.confirmed.connect(func():
+		var target: String="all" if everyone.button_pressed else id
+		var ok:=World.award_xp(state,target,int(amount.value)) if offline else NetworkManager.award_experience(target,int(amount.value))
+		if ok and offline: _refresh()
+		status.text="Опыт начислен." if ok else "Не удалось начислить опыт."
+		dialog.queue_free()
+	)
+	dialog.canceled.connect(dialog.queue_free)
+	dialog.popup_centered()
+
+
+func level_up(op: String,args: Dictionary) -> bool:
+	if master or Combat.active(state): return false
+	if offline:
+		var ok:=World.level_up(state,local_peer_id(),op,args)
+		if ok: _refresh()
+		return ok
+	return NetworkManager.request_level_up(op,args)==OK
+
+func inventory_action(op: String,args: Dictionary) -> Dictionary:
+	if master: return {"ok":false,"message":"Действие доступно персонажу."}
+	if Combat.active(state) and is_instance_valid(combat_screen) and combat_screen._busy(): return {"ok":false,"message":"Дождитесь окончания анимации."}
+	if not offline:
+		var ok:=NetworkManager.request_inventory(op,args)==OK
+		return {"ok":ok,"pending":ok,"message":"Ожидание сервера…" if ok else "Не удалось отправить запрос."}
+	var result: Dictionary
+	if Combat.active(state):
+		var ok:=op=="use" and Combat.command(state,local_peer_id(),"card","potion:"+str(args.get("key","")),Combat.hero_id(local_peer_id()))
+		result={"ok":ok,"message":"Зелье применено." if ok else "Сейчас применение недоступно."}
+	else:
+		result=World.inventory_command(state,local_peer_id(),op,args)
+	if result.get("ok",false): _refresh()
+	return result
+
+func _open_battle_inventory() -> void:
+	if master or not Combat.active(state): return
+	var id:=Combat.hero_id(local_peer_id())
+	var e: Dictionary=state.get("entities",{}).get(id,{})
+	if e.is_empty(): return
+	if is_instance_valid(battle_inventory):
+		battle_inventory.hide()
+		battle_inventory.queue_free()
+	battle_inventory=AcceptDialog.new()
+	battle_inventory.title="Рюкзак • "+str(e["name"])
+	battle_inventory.ok_button_text="Закрыть"
+	battle_inventory.theme=preload("res://ui/components/inventory_skin.gd").popup_theme(theme)
+	add_child(battle_inventory)
+	battle_inventory.confirmed.connect(battle_inventory.queue_free)
+	battle_inventory.canceled.connect(battle_inventory.queue_free)
+	battle_inventory.close_requested.connect(battle_inventory.queue_free)
+	battle_inventory_panel=InventoryPanel.new()
+	battle_inventory.add_child(battle_inventory_panel)
+	battle_inventory_panel.setup(e,board.image_for(str(e["asset"])),inventory_action,not offline)
+	_refresh_battle_inventory()
+	battle_inventory.popup_centered(Vector2i(800,450))
+
+func _refresh_battle_inventory() -> void:
+	var id:=Combat.hero_id(local_peer_id())
+	var e: Dictionary=state.get("entities",{}).get(id,{})
+	var f: Dictionary=state.get("combat",{}).get("fighters",{}).get(id,{})
+	var use_ok: bool=Combat.current(state)==id and f.get("status","")=="active" and not f.get("bonus",true) and not f.get("effects",{}).has("chill")
+	battle_inventory_panel.refresh(e,false,use_ok)
+
+
+func _open_campaign() -> void:
+	if not master or preparation_mode or Combat.active(state): return
+	if is_instance_valid(campaign_window):
+		campaign_window.hide()
+		campaign_window.queue_free()
+	campaign_window=CampaignWindow.new()
+	add_child(campaign_window)
+	campaign_window.setup(self)
+	CampaignUI.present(campaign_window,Vector2i(610,530))
+
+func campaign_title() -> String:
+	return preview_campaign_name if offline else NetworkManager.campaign_name
+
+func campaign_current_id() -> String:
+	return preview_campaign_id if offline else NetworkManager.campaign_id
+
+func _preview_roster() -> Dictionary:
+	var roster: Dictionary={}
+	for peer in demo_players: roster[int(peer)]=str(peer).pad_zeros(32)
+	return roster
+
+func campaign_save(title_value: String,id: String) -> Dictionary:
+	if not master or preparation_mode: return Campaign.failure("Сохранение доступно только мастеру в приключении.")
+	var result:=Campaign.save(state,_preview_roster(),title_value,id,true) if offline else NetworkManager.save_campaign(title_value,id)
+	if result.get("ok",false):
+		if offline:
+			preview_campaign_id=result["id"]
+			preview_campaign_name=result["name"]
+		status.text=result["message"]
+	return result
+
+func campaign_load_preview(id: String) -> Dictionary:
+	if not offline or not master or preparation_mode or Combat.active(state): return Campaign.failure("Загрузка доступна только в предпросмотре мастера.")
+	var result:=Campaign.restore(id,_preview_roster(),true)
+	if result.get("ok",false):
+		state=result["world"]
+		preview_campaign_id=result["id"]
+		preview_campaign_name=result["name"]
+		_select("")
+		board.reset_camera()
+		_refresh()
+	return result
+
+
+func _settings_title(parent: Control) -> Button:
+	var title:=Button.new()
+	title.text="DND-Game"
+	title.flat=true
+	title.add_theme_font_size_override("font_size",21)
+	title.mouse_default_cursor_shape=Control.CURSOR_POINTING_HAND
+	title.tooltip_text="Настройки · Esc"
+	parent.add_child(title)
+	title.pressed.connect(_open_settings)
+	return title
+
+func _unhandled_key_input(event: InputEvent) -> void:
+	if not event is InputEventKey or not event.pressed or event.echo or event.keycode!=KEY_ESCAPE: return
+	if not offline and NetworkManager.reconnecting: return
+	if is_instance_valid(settings_overlay):
+		settings_overlay._on_back()
+	else: _open_settings()
+	get_viewport().set_input_as_handled()
+
+func _open_settings() -> void:
+	if not offline and NetworkManager.reconnecting: return
+	if is_instance_valid(settings_overlay): return
+	if not ResourceLoader.exists("res://ui/settings/settings.gd"):
+		status.text="Файл настроек отсутствует. Установите обновление целиком."
+		return
+	board.release_focus()
+	settings_layer=CanvasLayer.new()
+	settings_layer.layer=30
+	add_child(settings_layer)
+	var script: Script=load("res://ui/settings/settings.gd")
+	settings_overlay=script.new()
+	settings_overlay.adventure_table=self
+	settings_overlay.adventure_closed.connect(_close_settings)
+	settings_layer.add_child(settings_overlay)
+	settings_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	settings_overlay.mouse_filter=Control.MOUSE_FILTER_STOP
+
+func _close_settings() -> void:
+	if is_instance_valid(settings_overlay):
+		if settings_overlay.awaiting_confirmation: settings_overlay.restore_settings()
+		settings_overlay.hide()
+	if is_instance_valid(settings_layer): settings_layer.queue_free()
+	settings_overlay=null
+	settings_layer=null
+
+func _show_reconnect(message: String,can_retry: bool) -> void:
+	if offline or master: return
+	if not is_instance_valid(reconnect_window):
+		_close_settings()
+		# Retire stale windows whose IDs belong to the previous peer.
+		if is_instance_valid(player_hud): player_hud.close_popups()
+		for child in find_children("*","Window",true,false):
+			if child!=get_window() and child.visible:
+				child.hide()
+				if not child is PopupMenu: child.queue_free()
+		board.release_focus()
+		reconnect_window=AcceptDialog.new()
+		reconnect_window.title="Связь с приключением"
+		reconnect_window.theme=CampaignUI.popup_theme(theme)
+		reconnect_window.exclusive=true
+		reconnect_window.unresizable=true
+		reconnect_window.get_ok_button().hide()
+		add_child(reconnect_window)
+		var content:=CampaignUI.column(reconnect_window,12)
+		content.custom_minimum_size.x=420
+		var headline:=CampaignUI.label(content,"ВОССТАНОВЛЕНИЕ СВЯЗИ",20)
+		headline.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER
+		reconnect_message=CampaignUI.label(content,"",15)
+		reconnect_message.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+		var desc:=CampaignUI.label(content,"Ваш персонаж остаётся у мастера. Игра не ставится на паузу.",13,CampaignUI.MUTED)
+		desc.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+		var row:=CampaignUI.row(content)
+		reconnect_retry=_button(row,"Повторить",NetworkManager.retry_reconnect)
+		_button(row,"Выйти в меню",NetworkManager.cancel_reconnect)
+		reconnect_window.close_requested.connect(NetworkManager.cancel_reconnect)
+		reconnect_window.canceled.connect(NetworkManager.cancel_reconnect)
+		CampaignUI.present(reconnect_window,Vector2i(510,250))
+	reconnect_message.text=message
+	reconnect_retry.disabled=not can_retry
+
+func _on_reconnected() -> void:
+	if offline or master: return
+	if is_instance_valid(reconnect_window):
+		reconnect_window.hide()
+		reconnect_window.queue_free()
+	reconnect_window=null
+	state=NetworkManager.world_state
+	board.local_id=local_peer_id()
+	board.set_player_move_mode(false)
+	if is_instance_valid(combat_screen): combat_screen.reset_after_reconnect(state)
+	_select(Combat.hero_id(local_peer_id()))
+	_refresh()
+	status.text="Связь восстановлена. Вы вернулись в приключение."

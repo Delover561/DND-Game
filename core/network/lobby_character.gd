@@ -1,5 +1,7 @@
 extends RefCounted
 ## Compact, bounded character summary. Never transmits file paths or full saves.
+const Inventory = preload("res://core/characters/character_inventory.gd")
+const Actions = preload("res://core/characters/inventory_actions.gd")
 const Store = preload("res://core/saves/character_store.gd")
 const Progress = preload("res://core/characters/character_progress.gd")
 const RACES := {"human":"Человек","elf":"Эльф","dwarf":"Дварф","halfling":"Полурослик","half_orc":"Полуорк"}
@@ -33,7 +35,7 @@ static func from_save(id: String) -> Dictionary:
 		thumb = image.save_png_to_buffer()
 		if thumb.size() > MAX_PORTRAIT:
 			thumb = PackedByteArray()
-	return clean({"id":id,"name":data["name"],"race":data["race"],"class":data["class"],"level":Progress.level_for(int(progress["xp"])),"attributes":data["attributes"],"hp":progress["hp"],"max_hp":stats["hp"],"ac":stats["ac"],"speed":stats["speed"],"portrait":thumb})
+	return clean({"id":id,"name":data["name"],"race":data["race"],"class":data["class"],"level":Progress.actual(progress),"advance":progress["advance"],"recovery":progress["recovery"],"xp":int(progress["xp"]),"attributes":Progress.attributes(data["attributes"],progress),"hp":progress["hp"],"max_hp":int(stats["hp"])+int(progress["advance"]["hp_bonus"]),"ac":stats["ac"],"speed":stats["speed"],"inventory":Actions.persistent(stats),"portrait":thumb})
 
 static func _valid_int(value: Variant, low: int, high: int) -> bool:
 	return typeof(value) == TYPE_INT and int(value) >= low and int(value) <= high
@@ -71,7 +73,16 @@ static func clean(raw: Variant) -> Dictionary:
 		if not _valid_int(attributes.get(key),1,30):
 			return {}
 		safe_attrs[key] = attributes[key]
-	return {"id":id,"name":name_value.strip_edges(),"race":race,"class":cls,"level":raw["level"],"attributes":safe_attrs,"hp":raw["hp"],"max_hp":raw["max_hp"],"ac":raw["ac"],"speed":raw["speed"],"portrait":_safe_thumb(raw.get("portrait"))}
+	var xp: Variant=raw.get("xp",Progress.threshold(int(raw["level"])))
+	if not _valid_int(xp,0,Progress.MAX_XP): return {}
+	var inventory:=Inventory.clean(raw.get("inventory",{}))
+	if raw.has("inventory") and inventory.is_empty(): return {}
+	var advance:=Progress.advance(raw,Progress.level_for(int(xp)))
+	if not inventory.is_empty() and (int(inventory["hp"])+int(advance["hp_bonus"])!=int(raw["max_hp"]) or inventory["ac"]!=raw["ac"] or inventory["speed"]!=raw["speed"]): return {}
+	var result: Dictionary={"id":id,"name":name_value.strip_edges(),"race":race,"class":cls,"level":int(Progress.advance(raw,Progress.level_for(int(xp)))["level"]),"advance":Progress.advance(raw,Progress.level_for(int(xp))),"xp":xp,"attributes":safe_attrs,"hp":raw["hp"],"max_hp":raw["max_hp"],"ac":raw["ac"],"speed":raw["speed"],"portrait":_safe_thumb(raw.get("portrait"))}
+	result["recovery"]=Progress.recovery(raw,int(advance["level"]))
+	result["inventory"]=Actions.persistent(inventory if not inventory.is_empty() else Inventory.from_profile(result))
+	return result
 
 static func texture_for(profile: Dictionary) -> Texture2D:
 	var bytes := _safe_thumb(profile.get("portrait"))

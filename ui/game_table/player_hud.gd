@@ -1,11 +1,19 @@
 extends VBoxContainer
 ## Exploration HUD. GameTable retains the shared camera, network and combat.
+const NetBadge = preload("res://ui/components/network_badge.gd")
+const Rest = preload("res://core/session/rest_model.gd")
+var clock_label: Label
+var rest_button: Button
+var previous_rest_phase: String=""
+const Advancement = preload("res://core/characters/level_advancement.gd")
+const LevelWindow = preload("res://ui/game_table/level_up_window.gd")
 const World = preload("res://core/session/world_model.gd")
 const Canvas = preload("res://ui/game_table/map_canvas.gd")
 const MusicPanel = preload("res://ui/game_table/session_music.gd")
 const Hero = preload("res://core/network/lobby_character.gd")
 const Store = preload("res://core/saves/character_store.gd")
 const Inventory = preload("res://core/characters/character_inventory.gd")
+const PolyDice = preload("res://ui/character_sheet/polyhedral_stage.gd")
 const D20 = preload("res://ui/character_sheet/d20_stage.gd")
 const AdventurerSheet = preload("res://ui/game_table/adventurer_sheet.gd")
 const Chest = preload("res://core/session/chest_data.gd")
@@ -27,6 +35,8 @@ var session_music: HBoxContainer
 var hero_card: PanelContainer
 var hero_name: Label
 var hero_level: Label
+var level_button: Button
+var level_window: AcceptDialog
 var hero_hp: Label
 var hero_bar: ProgressBar
 var hero_ac: Label
@@ -41,6 +51,7 @@ var local_volume: HSlider
 var roll_dialog: AcceptDialog
 var roll_result: Label
 var die: Control
+var poly_dice: Control
 var roll_button: Button
 var roll_sides: OptionButton
 var roll_count: SpinBox
@@ -62,9 +73,15 @@ func setup(owner: Control) -> void:
 	add_theme_constant_override("separation",4)
 	var header := _panel(self)
 	var head = table._row(header)
-	table._label(head,"DND-Game",21)
+	table._settings_title(head)
 	var location: Label = table._label(head,"Лесная поляна" + (" • Предпросмотр" if table.offline else ""),16,MUTED)
 	location.size_flags_horizontal = SIZE_EXPAND_FILL
+	if not table.offline:
+		var ping:=NetBadge.new()
+		head.add_child(ping)
+		ping.setup(0,true)
+	clock_label=table._label(head,"",12,MUTED)
+	rest_button=table._button(head,"Отдых",table._confirm_rest)
 	table._button(head,"Персонаж",_open_sheet.bind(false))
 	table._button(head,"Журнал",_open_journal)
 	table._button(head,"Отряд",func(): right_sidebar.visible = not right_sidebar.visible)
@@ -97,6 +114,9 @@ func setup(owner: Control) -> void:
 	hero_level = table._label(hero_column,"",13,MUTED)
 	hero_level.clip_text = true
 	hero_level.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	level_button=table._button(hero_column,"↑ Повысить уровень",_open_level_up)
+	level_button.hide()
+	if not table.offline: NetworkManager.level_up_result.connect(_level_reply)
 	hero_bar = _health(hero_column,18)
 	hero_hp = Label.new()
 	hero_hp.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -255,12 +275,20 @@ func own() -> Dictionary:
 
 func refresh(next: Dictionary,selection: String) -> void:
 	state = next
+	clock_label.text=Rest.clock_text(state)
 	selected_id = selection
 	var e := own()
+	var rest_phase:=Rest.phase(e)
+	rest_button.text={"requested":"Отдых ⏳","resting":"Отдыхаем","interrupted":"Отдых прерван","complete":"Отдых ✓"}.get(rest_phase,"Отдых")
+	rest_button.tooltip_text="Короткий или длительный отдых"
+	if rest_phase!=previous_rest_phase:
+		if previous_rest_phase!="" and rest_phase in ["resting","interrupted","complete"]:
+			status.text={"resting":"Мастер разрешил отдых.","interrupted":"Отдых прерван.","complete":"Отдых завершён. Откройте окно отдыха."}[rest_phase]
+		previous_rest_phase=rest_phase
 	if not e.is_empty():
 		var profile := _profile(table.local_peer_id())
 		hero_name.text = str(e["name"])
-		hero_level.text = "%s • Уровень %d" % [Hero.CLASSES.get(e.get("class","warrior"),"Герой"),e.get("level",1)]
+		hero_level.text = "%s • Уровень %d" % [Hero.CLASSES.get(e.get("class","warrior"),"Герой"),e.get("level",1)]+" • %d XP"%int(e.get("xp",0))
 		hero_ac.text = "КБ %d" % int(e["ac"])
 		hero_speed.text = "Скорость %d фт." % int(profile.get("speed",e.get("speed",30)))
 		hero_bar.max_value = maxi(1,int(e["max_hp"]))
@@ -272,7 +300,10 @@ func refresh(next: Dictionary,selection: String) -> void:
 			hero_asset = key
 		if is_instance_valid(sheet_dialog) and sheet_dialog.visible:
 			sheet_dialog.refresh(e)
-	move_button.disabled = e.is_empty() or int(e.get("hp",0))<=0
+	level_button.visible=Advancement.eligible(e)
+	level_button.disabled=state.get("combat",{}).get("active",false)
+	if is_instance_valid(level_window) and level_window.visible: level_window.refresh(e)
+	move_button.disabled = e.is_empty() or int(e.get("hp",0))<=0 or Rest.active(e)
 	if move_button.disabled and board.player_move_mode:
 		board.set_player_move_mode(false)
 	refresh_selection(selection)
@@ -313,7 +344,7 @@ func _refresh_party() -> void:
 	for id in party:
 		var e: Dictionary = party[id]
 		if e.get("player",false) and int(e["owner"])!=table.local_peer_id():
-			entries.append([id,e["name"],e["hp"],e["max_hp"],e["asset"]])
+			entries.append([id,e["name"],e["hp"],e["max_hp"],e["asset"],e.get("offline",false)])
 	var key := str(entries)
 	if key==party_key:
 		return
@@ -329,6 +360,11 @@ func _refresh_party() -> void:
 		name_label.clip_text = true
 		name_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		table._label(col,"HP %d/%d"%[e["hp"],e["max_hp"]],12,MUTED)
+		if not table.offline:
+			var ping:=NetBadge.new()
+			col.add_child(ping)
+			ping.setup(int(e["owner"]),false,e.get("offline",false))
+		elif e.get("offline",false): table._label(col,"Нет связи",11,Color("#d09a6b"))
 		var bar := _health(col,6)
 		bar.max_value = maxi(1,int(e["max_hp"]))
 		bar.value = int(e["hp"])
@@ -489,6 +525,9 @@ func _open_dice() -> void:
 	die = D20.new()
 	col.add_child(die)
 	die.hide()
+	poly_dice=PolyDice.new()
+	col.add_child(poly_dice)
+	poly_dice.hide()
 	roll_result = table._label(col,"Выберите кубики и нажмите «Бросить».",16)
 	roll_result.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	roll_button = table._button(col,"Бросить",_request_roll)
@@ -500,6 +539,7 @@ func _request_roll() -> void:
 		return
 	roll_result.text = "Бросок..."
 	die.hide()
+	poly_dice.hide()
 	roll_button.disabled = true
 	if not table.explore("roll","",roll_sides.get_selected_id(),int(roll_count.value),int(roll_modifier.value)):
 		roll_result.text = "Бросок недоступен."
@@ -529,28 +569,20 @@ func _present_roll(roll: Dictionary) -> void:
 		if die.begin(int(roll["values"][0])):
 			return
 	die.hide()
+	roll_result.text = "Кубики вращаются..."
+	var label:=roll_result
+	var button:=roll_button
+	poly_dice.finished.connect(func():
+		if is_instance_valid(label): label.text=caption
+		if is_instance_valid(button): button.disabled=false
+	,CONNECT_ONE_SHOT)
+	if poly_dice.begin(int(roll["sides"]),roll["values"]): return
+	poly_dice.hide()
 	roll_result.text = caption
 	roll_button.disabled = false
 
 func _open_settings() -> void:
-	var d := _dialog("Настройки приключения")
-	var col = table._column(d,360)
-	var grid := CheckBox.new()
-	grid.text = "Показывать сетку"
-	grid.button_pressed = board.grid_visible
-	grid.toggled.connect(func(value: bool): board.grid_visible = value)
-	col.add_child(grid)
-	table._button(col,"Вся карта",board.reset_camera)
-	table._label(col,"Моя громкость музыки",14)
-	var slider := HSlider.new()
-	slider.min_value = 0.0
-	slider.max_value = 1.0
-	slider.step = 0.01
-	slider.value = session_music.personal
-	slider.value_changed.connect(session_music._personal_changed)
-	col.add_child(slider)
-	_wrap(col,"Колесо мыши — масштаб. СКМ, ПКМ или пробел + ЛКМ — перемещение камеры.")
-	d.popup_centered()
+	table._open_settings()
 
 func close_popups() -> void:
 	if is_instance_valid(session_music.dialog):
@@ -559,3 +591,16 @@ func close_popups() -> void:
 		if child is Window:
 			child.hide()
 			child.queue_free()
+
+
+func _open_level_up() -> void:
+	if not Advancement.eligible(own()): return
+	close_popups()
+	level_window=LevelWindow.new()
+	add_child(level_window)
+	level_window.setup(own(),table.level_up,table.theme)
+	level_window.popup_centered(Vector2i(610,570))
+
+func _level_reply(ok: bool,message: String) -> void:
+	if is_instance_valid(level_window) and level_window.visible: level_window.response(ok,message)
+	status.text=message

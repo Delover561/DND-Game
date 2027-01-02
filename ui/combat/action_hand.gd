@@ -50,13 +50,14 @@ class ActionCard extends Button:
 		return Rect2(Vector2.ZERO,size).has_point(local)
 
 	func _description() -> String:
+		if data.has("description"): return data["description"]
 		var amount := int(data["amount"])
 		match str(data["kind"]):
 			"guard": return "+2 КД до начала следующего хода."
-			"self_heal": return "Восстанавливает себе до %d ХП." % amount
-			"heal": return "Восстанавливает союзнику до %d ХП." % amount
-			"force": return "Наносит %d урона без проверки попадания." % amount
-			_: return "При попадании: %d урона. D20 +%d против КД." % [amount,data["hit"]]
+			"self_heal": return "Восстанавливает %s ХП себе." % str(data.get("formula",amount))
+			"heal": return "Восстанавливает %s ХП союзнику." % str(data.get("formula",amount))
+			"force": return "Урон %s без проверки попадания." % str(data.get("formula",amount))
+			_: return "При попадании: %s урона. D20 %+d против КД." % [str(data.get("formula",amount)),data["hit"]]
 
 	func _wrapped(value: String,sz: int,width: float) -> Array[String]:
 		var output: Array[String] = []
@@ -141,6 +142,8 @@ class ActionCard extends Button:
 		draw_rect(art_rect.grow(1),Color(border.r,border.g,border.b,0.65),false,1.5)
 		var amount:=int(data["amount"])
 		var value := "+%d КД" % amount if data["kind"]=="guard" else ("+%d ХП" % amount if data["kind"] in ["heal","self_heal"] else "%d УРОНА" % amount)
+		if data.has("formula") or data.has("spell"):
+			value=str(data.get("formula","ЭФФЕКТ"))
 		draw_rect(Rect2(12,126,size.x-24,20),Color(0.06,0.05,0.04,0.91))
 		_center(value,141,12,bright)
 		var desc_y := 163.0
@@ -150,7 +153,9 @@ class ActionCard extends Button:
 		for line in desc:
 			_center(line,desc_y,desc_font,Color("#ebd8b7"))
 			desc_y+=12
-		if data["once"]:
+		if data.has("spell"):
+			_center("Заговор · бесплатно" if data["tier"]==0 else "Ячейка · круг %d"%data["tier"],217,11,bright)
+		elif data["once"]:
 			_center("МП %d · 1/бой" % int(data["mana_cost"]) if int(data.get("mana_cost",0))>0 else "1 раз за бой",217,11,bright)
 		var text_color := Color("#b9d1a2") if allowed else Color("#b7a38b")
 		draw_line(Vector2(19,224),Vector2(size.x-19,224),Color(border.r,border.g,border.b,0.37),1,true)
@@ -177,7 +182,7 @@ func _art_for(data: Dictionary) -> Texture2D:
 	if kind=="guard": index=1
 	elif kind in ["heal","self_heal"]: index=2
 	elif kind=="force": index=3
-	elif id=="fire": index=4
+	elif data.has("spell"): index=4 if data["kind"] not in ["temp_hp","blind"] else 7
 	elif id in ["bow","mark"]: index=5
 	elif id in ["strike","offhand"]: index=6
 	elif id in ["light","smite"]: index=7
@@ -196,7 +201,7 @@ func add_card(data: Dictionary,allowed: bool,reason: String,target_id: String) -
 	card.allowed = allowed
 	card.reason = reason
 	card.target_id = target_id
-	card.accent = BLUE if data["slot"]=="bonus" else GOLD
+	card.accent = Color("#a6cde7") if data.has("spell") else (BLUE if data["slot"]=="bonus" else GOLD)
 	card.illustration=_art_for(data)
 	add_child(card)
 	card.pressed.connect(func():

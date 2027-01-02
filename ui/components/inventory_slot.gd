@@ -128,3 +128,37 @@ func _draw() -> void:
 		var w := font.get_string_size(caption,HORIZONTAL_ALIGNMENT_LEFT,-1,12).x
 		draw_style_box(GoldUI.box(Color("#15140f"),GoldUI.EDGE,0,2),Rect2(size.x-w-10,size.y-19,w+8,17))
 		draw_string(font,Vector2(size.x-w-6,size.y-6),caption,HORIZONTAL_ALIGNMENT_LEFT,-1,12,GoldUI.GOLD)
+
+var drag_payload: Dictionary={}
+var drop_cell: Dictionary={}
+var accepts_drop: Callable
+var handle_drop: Callable
+
+func drag_setup(payload: Dictionary,target: Dictionary,accept: Callable,drop: Callable) -> void:
+	drag_payload=payload.duplicate()
+	drop_cell=target.duplicate()
+	accepts_drop=accept
+	handle_drop=drop
+	if not target.is_empty() and item.is_empty():
+		# Empty cells are drop targets, but still look like recessed empty slots.
+		disabled=false
+		focus_mode=Control.FOCUS_NONE
+		toggle_mode=false
+		add_theme_stylebox_override("normal",GoldUI.box(Color("#1c1b15"),Color("#55462e"),0,3))
+		add_theme_stylebox_override("pressed",GoldUI.box(Color("#28251a"),GoldUI.EDGE,0,3))
+
+func _get_drag_data(_position: Vector2) -> Variant:
+	if drag_payload.is_empty() or item.is_empty(): return null
+	var ghost:=PanelContainer.new()
+	ghost.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	ghost.add_theme_stylebox_override("panel",GoldUI.box(Color("#392d20"),GoldUI.GOLD,7))
+	var label:=GoldUI.label(ghost,str(item.get("name","Предмет")),14)
+	label.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	set_drag_preview(ghost)
+	return drag_payload.duplicate()
+
+func _can_drop_data(_position: Vector2,data: Variant) -> bool:
+	return not drop_cell.is_empty() and accepts_drop.is_valid() and bool(accepts_drop.call(data,drop_cell))
+
+func _drop_data(_position: Vector2,data: Variant) -> void:
+	if _can_drop_data(_position,data) and handle_drop.is_valid(): handle_drop.call(data,drop_cell)
